@@ -1,0 +1,9 @@
+aws_profile = "my-test-profile"
+region      = "us-east-1"
+
+# Optional: defaults to the default VPC and its subnets.
+# vpc_id     = "vpc-0123456789abcdef0"
+# subnet_ids = ["subnet-aaa", "subnet-bbb"]
+
+# Optional: allow load generation from your network.
+# allowed_cidr_blocks = ["10.0.0.0/16"]

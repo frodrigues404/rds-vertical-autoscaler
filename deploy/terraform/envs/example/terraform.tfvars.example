@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars and fill in.
+account_id = "123456789012"
+region     = "us-east-1"
+
+# Instances the automation may really modify. Leave empty to only simulate.
+modifiable_db_instances = []
+
+# tags = {
+#   Owner = "platform-team"
+# }

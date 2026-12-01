@@ -1,0 +1,133 @@
+{
+  "Comment": "Vertical scaling of one RDS instance (rds-scheduler). Waits run in Step Functions, so no Lambda runs during the class change.",
+  "StartAt": "AcquireLock",
+  "TimeoutSeconds": ${timeout_seconds},
+  "States": {
+    "AcquireLock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${executor_arn}",
+        "Payload": { "action": "acquire", "execution.$": "$$.Execution.Id", "job.$": "$" }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "LockNotAcquired" }],
+      "Next": "Prepare"
+    },
+    "LockNotAcquired": {
+      "Type": "Fail",
+      "Error": "LockNotAcquired",
+      "Cause": "The instance is locked by a maintenance or another execution. Nothing was changed."
+    },
+    "Prepare": {
+      "Type": "Task",
+      "Comment": "Revalidates policy, live instance state and target class compatibility.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${executor_arn}",
+        "Payload": { "action": "prepare", "job.$": "$" }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "HandleFailure" }],
+      "Next": "Modify"
+    },
+    "Modify": {
+      "Type": "Task",
+      "Comment": "ModifyDBInstance with ApplyImmediately. Idempotent on retries.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${executor_arn}",
+        "Payload": { "action": "modify", "job.$": "$" }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "HandleFailure" }],
+      "Next": "Wait"
+    },
+    "Wait": {
+      "Type": "Wait",
+      "Seconds": ${poll_interval_seconds},
+      "Next": "Check"
+    },
+    "Check": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${consulta_arn}",
+        "Payload.$": "$"
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        { "ErrorEquals": ["TerminalStatusError", "ConflictError"], "MaxAttempts": 0 },
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 15, "MaxAttempts": 3, "BackoffRate": 2 }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "HandleFailure" }],
+      "Next": "IsDone"
+    },
+    "IsDone": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.done", "BooleanEquals": true, "Next": "Finalize" },
+        { "Variable": "$.attempt", "NumericGreaterThanEquals": ${max_poll_attempts}, "Next": "TimedOut" }
+      ],
+      "Default": "Wait"
+    },
+    "TimedOut": {
+      "Type": "Pass",
+      "Result": { "Error": "ScalingTimeout", "Cause": "The instance did not finish the class change in time." },
+      "ResultPath": "$.error",
+      "Next": "HandleFailure"
+    },
+    "Finalize": {
+      "Type": "Task",
+      "Comment": "Records the new class, starts the cooldown and releases the lock.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${executor_arn}",
+        "Payload": { "action": "finalize", "job.$": "$" }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "HandleFailure" }],
+      "Next": "Succeeded"
+    },
+    "Succeeded": {
+      "Type": "Succeed"
+    },
+    "HandleFailure": {
+      "Type": "Task",
+      "Comment": "Releases the lock only if the instance is stable; otherwise keeps it and flags a manual check.",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${executor_arn}",
+        "Payload": { "action": "fail", "job.$": "$" }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "ScalingFailed" }],
+      "Next": "ScalingFailed"
+    },
+    "ScalingFailed": {
+      "Type": "Fail",
+      "Error": "ScalingFailed",
+      "Cause": "See the error event of the executor in CloudWatch Logs."
+    }
+  }
+}

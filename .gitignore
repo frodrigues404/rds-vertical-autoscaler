@@ -1,0 +1,50 @@
+# --- Terraform
+# Providers/modules downloaded by init, local state and saved plans.
+# The state is local by default: it is NOT in git, keep it safe (or move to a
+# remote backend such as S3).
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Per-deployment values (account ID, tags, instances). Templates are the
+# committed *.example files.
+terraform.tfvars
+
+# Image digests written by make push-images. Keep the file next to your state:
+# without it, a plan removes the stack (module count = 0).
+images.auto.tfvars.json
+
+# Notification webhook URL (carries the flow signature), one per environment:
+# deploy/terraform/envs/<env>/secret.auto.tfvars
+secret.auto.tfvars
+
+# --- Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# --- Python (docs/img/arquitetura.py)
+__pycache__/
+.venv/
+venv/
+
+# --- Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+
+# --- Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

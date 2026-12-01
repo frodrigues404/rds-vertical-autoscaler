@@ -1,0 +1,117 @@
+# Load test for rds-scheduler: generates load on an RDS PostgreSQL instance
+# with pgbench so the autoscaler decides to scale up.
+#
+# The pod runs on its own: it waits for the database, creates and populates
+# the "stress" database if needed, then keeps the load for DURATION seconds,
+# restarting pgbench when the connection drops (the class change restarts
+# the instance for a couple of minutes).
+#
+# Usage (cluster in the same network as the database). Set PGHOST and PGUSER
+# below to your instance endpoint and user first:
+#
+#   CTX=my-kube-context
+#
+#   # 1. Password as a Secret (prompted, never written to disk)
+#   read -s -p "Database password: " PGPASS; echo
+#   kubectl --context $CTX -n default create secret generic pgbench-stress \
+#     --from-literal=PGPASSWORD="$PGPASS"; unset PGPASS
+#
+#   # 2. Start the load (edit SCENARIO/DURATION below if needed)
+#   kubectl --context $CTX -n default apply -f deploy/loadtest/pgbench-stress.yaml
+#
+#   # 3. Follow it
+#   kubectl --context $CTX -n default logs -f pgbench-stress
+#
+#   # 4. Stop the load before DURATION ends
+#   kubectl --context $CTX -n default delete pod pgbench-stress
+#
+#   # 5. Cleanup when done testing (the "stress" database takes ~1.5 GB)
+#   kubectl --context $CTX -n default run pgbench-cleanup --rm -i --restart=Never --image=postgres:18 \
+#     --env PGHOST=my-database.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com --env PGUSER=dbadmin \
+#     --env PGPASSWORD="$(kubectl --context $CTX -n default get secret pgbench-stress -o jsonpath='{.data.PGPASSWORD}' | base64 -d)" \
+#     --command -- dropdb --if-exists -d postgres stress
+#   kubectl --context $CTX -n default delete secret pgbench-stress
+#
+# Scenarios:
+#   io   read/write on a dataset larger than the RAM: memory, disk queue and
+#        latency (the signals that confirm a memory bottleneck). Default.
+#   cpu  read-only queries: CPU bound when the data is cached.
+#   mem  large sorts per connection: memory pressure and swap.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pgbench-stress
+  labels:
+    app: pgbench-stress
+    purpose: rds-scheduler-loadtest
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 7200 # hard stop after 2 h, whatever happens
+  containers:
+    - name: pgbench
+      image: postgres:18
+      env:
+        - name: PGHOST
+          value: my-database.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com
+        - name: PGUSER
+          value: dbadmin
+        - name: PGDATABASE
+          value: postgres
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: pgbench-stress
+              key: PGPASSWORD
+        - name: SCENARIO
+          value: io
+        - name: DURATION # seconds of load
+          value: "1800"
+        - name: SCALE # pgbench scale factor: 100 = ~1.5 GB
+          value: "100"
+      command: ["bash", "-c"]
+      args:
+        - |
+          set -uo pipefail
+          log() { echo "$(date +%H:%M:%S) $*"; }
+
+          log "waiting for $PGHOST"
+          until pg_isready -t 5 >/dev/null; do sleep 5; done
+          psql -Atc 'select version()' || { log "cannot connect (password? network?)"; exit 1; }
+
+          if ! psql -Atc "select 1 from pg_database where datname = 'stress'" | grep -q 1; then
+            log "creating database stress"
+            createdb stress || exit 1
+          fi
+          if ! psql -d stress -Atc 'select 1 from pgbench_accounts limit 1' >/dev/null 2>&1; then
+            log "populating stress (scale $SCALE, a few minutes)"
+            pgbench -i -s "$SCALE" stress || exit 1
+          fi
+
+          cat > /tmp/mem.sql <<'SQL'
+          SET work_mem = '64MB';
+          SELECT count(*) FROM (SELECT g FROM generate_series(1, 3000000) g ORDER BY md5(g::text)) s;
+          SQL
+
+          case "$SCENARIO" in
+            io)  args=(-c 20 -j 4) ;;
+            cpu) args=(-S -c 16 -j 4) ;;
+            mem) args=(-n -f /tmp/mem.sql -c 12 -j 4) ;;
+            *)   log "unknown SCENARIO $SCENARIO"; exit 1 ;;
+          esac
+
+          end=$(( $(date +%s) + DURATION ))
+          log "scenario $SCENARIO for ${DURATION}s"
+          while left=$(( end - $(date +%s) )); [ "$left" -gt 0 ]; do
+            pgbench "${args[@]}" -T "$left" -P 60 stress && break
+            log "pgbench stopped (instance restarting during the class change?), retrying in 15s"
+            sleep 15
+            until pg_isready -t 5 >/dev/null; do sleep 5; done
+          done
+          log "done"
+      resources:
+        requests:
+          cpu: 500m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 256Mi

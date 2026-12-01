@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars and fill in.
+account_id = "123456789012"
+region     = "us-east-1"
+
+# Only when the autoscaler runs in other accounts than this one:
+# consumer_account_ids = ["210987654321"]
+
+# tags = {
+#   Owner = "platform-team"
+# }
