@@ -32,11 +32,6 @@ secret.auto.tfvars
 *.out
 coverage.*
 
-# --- Python (docs/img/arquitetura.py)
-__pycache__/
-.venv/
-venv/
-
 # --- Local environment and secrets
 .env
 .env.*

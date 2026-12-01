@@ -30,8 +30,7 @@ instance is `available`, never outside `baseline_class` ± `max_steps`, and it
 stops acting if someone moves the class outside that range by hand.
 
 Rules are per database and fully configurable: see
-[`examples/`](examples/) and [`docs/funcionamento.md`](docs/funcionamento.md)
-(Portuguese, detailed).
+[`examples/`](examples/) and [`docs/how-it-works.md`](docs/how-it-works.md).
 
 ## Requirements
 
@@ -198,5 +197,5 @@ cmd/            Lambda entry points (avaliador = evaluator, executor, consulta =
 internal/       policy, alarms, decision, evaluator, workflow, notify, RDS and DynamoDB clients
 deploy/         Terraform module, environments (registry, example) and a pgbench load test
 examples/       policy examples and templates
-docs/           detailed documentation (Portuguese) and the architecture diagram
+docs/           detailed documentation and the architecture diagram
 ```
