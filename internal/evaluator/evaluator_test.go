@@ -132,7 +132,7 @@ func setup(p policy.Policy, cpuState string) (*Evaluator, *fakeStore, *bytes.Buf
 	ev := &Evaluator{
 		Store: st,
 		RDS: fakeRDS{inst: rdsx.Instance{
-			Instance:          decision.Instance{Class: "db.t3.small", Status: "available"},
+			Instance:          decision.Instance{Class: "db.t3.small", Status: "available", MultiAZ: true},
 			MaintenanceWindow: "sun:05:00-sun:05:30",
 		}},
 		Alarms: alarmStates(p, cpuState),

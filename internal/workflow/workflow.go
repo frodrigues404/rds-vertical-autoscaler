@@ -185,6 +185,8 @@ func (h *Handler) prepare(ctx context.Context, job Job) (Job, error) {
 		return job, errors.New("instance has pending modifications")
 	case inst.Class != d.CurrentClass:
 		return job, fmt.Errorf("instance class changed from %s to %s since the decision", d.CurrentClass, inst.Class)
+	case d.Action == decision.ActionScaleUp && !inst.MultiAZ && !p.AllowSingleAZScaleUp:
+		return job, errors.New("scaling up a Single-AZ instance is not authorized (allow_single_az_scale_up)")
 	}
 	if d.Action == decision.ActionScaleDown {
 		w, err := window.Parse(inst.MaintenanceWindow)
