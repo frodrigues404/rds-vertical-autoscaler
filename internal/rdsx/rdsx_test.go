@@ -36,3 +36,27 @@ func TestConnectionParameter(t *testing.T) {
 		}
 	}
 }
+
+func TestBaselineIOPS(t *testing.T) {
+	for _, tt := range []struct {
+		storage string
+		gib     int32
+		iops    int32
+		want    float64
+	}{
+		{"gp2", 20, 0, 100},      // minimum
+		{"gp2", 500, 0, 1500},    // 3 per GiB
+		{"gp2", 30000, 0, 64000}, // maximum
+		{"gp3", 20, 3000, 3000},  // RDS reports the gp3 baseline
+		{"gp3", 400, 12000, 12000},
+		{"io2", 100, 5000, 5000},
+	} {
+		got, err := BaselineIOPS(Instance{StorageType: tt.storage, AllocatedStorage: tt.gib, IOPS: tt.iops})
+		if err != nil || got != tt.want {
+			t.Errorf("%s %d GiB %d IOPS: got %v, %v; want %v", tt.storage, tt.gib, tt.iops, got, err, tt.want)
+		}
+	}
+	if _, err := BaselineIOPS(Instance{StorageType: "standard", AllocatedStorage: 100}); err == nil {
+		t.Error("magnetic storage: expected error")
+	}
+}

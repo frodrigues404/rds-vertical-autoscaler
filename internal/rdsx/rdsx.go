@@ -36,7 +36,10 @@ type Instance struct {
 	Engine        string
 	EngineVersion string
 	StorageType   string
-	MultiAZ       bool
+	// AllocatedStorage is in GiB; IOPS is the provisioned IOPS, if any.
+	AllocatedStorage int32
+	IOPS             int32
+	MultiAZ          bool
 	// PendingClass is the class of a pending modification, if any.
 	PendingClass string
 	// MaintenanceWindow is the weekly window in UTC, e.g. "sun:05:00-sun:05:30".
@@ -93,7 +96,10 @@ func (c *Client) Describe(ctx context.Context, id string) (Instance, error) {
 		EngineVersion: aws.ToString(db.EngineVersion),
 		StorageType:   aws.ToString(db.StorageType),
 		MultiAZ:       aws.ToBool(db.MultiAZ),
-		PendingClass:  pendingClass(db.PendingModifiedValues),
+
+		AllocatedStorage: aws.ToInt32(db.AllocatedStorage),
+		IOPS:             aws.ToInt32(db.Iops),
+		PendingClass:     pendingClass(db.PendingModifiedValues),
 
 		MaintenanceWindow: aws.ToString(db.PreferredMaintenanceWindow),
 		ParameterGroup:    parameterGroup(db.DBParameterGroups),
@@ -177,6 +183,26 @@ func (c *Client) Orderable(ctx context.Context, inst Instance) (map[string]bool,
 	c.cache[key] = cached{classes: classes, at: c.now()}
 	c.mu.Unlock()
 	return classes, nil
+}
+
+// gp2 baseline: 3 IOPS per GiB, at least 100, at most 64,000 on RDS.
+const (
+	gp2IOPSPerGiB = 3
+	gp2MinIOPS    = 100
+	gp2MaxIOPS    = 64000
+)
+
+// BaselineIOPS returns the IOPS the storage of the instance sustains: the
+// provisioned IOPS of io1, io2 and gp3 (RDS reports the gp3 baseline too),
+// or the gp2 baseline, ignoring burst credits. Magnetic storage has none.
+func BaselineIOPS(inst Instance) (float64, error) {
+	switch {
+	case inst.StorageType == "gp2":
+		return float64(min(max(gp2IOPSPerGiB*int64(inst.AllocatedStorage), gp2MinIOPS), gp2MaxIOPS)), nil
+	case inst.IOPS > 0:
+		return float64(inst.IOPS), nil
+	}
+	return 0, fmt.Errorf("instance %s: storage type %q has no provisioned or baseline IOPS (remove the scale_down.iops rule)", inst.ID, inst.StorageType)
 }
 
 // ModifyClass requests an immediate class change. It may cause downtime.

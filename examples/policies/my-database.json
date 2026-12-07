@@ -23,7 +23,9 @@
   },
   "scale_down": {
     "cpu": {"below_pct": 30, "minutes": 120},
-    "memory": {"below_pct": 35, "minutes": 120},
-    "connections": {"below_pct": 50, "minutes": 120}
+    "connections": {"below_pct": 50, "minutes": 120},
+    "swap": {"max_mb": 64, "minutes": 120},
+    "iops": {"below_pct": 50, "minutes": 120},
+    "free_memory": {"above_pct": 25, "minutes": 120}
   }
 }

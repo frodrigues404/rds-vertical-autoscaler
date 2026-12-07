@@ -76,6 +76,11 @@ type Input struct {
 	// (see alarms.Read). Scale up wins when both are set.
 	ScaleUp   []alarms.Alarm
 	ScaleDown []alarms.Alarm
+	// PeakScaleDown asks to scale down when the rules held over the peak
+	// hours (policies with peak_hours); it is the reason. PeakNotMet says
+	// why they did not.
+	PeakScaleDown string
+	PeakNotMet    string
 	// InMaintenanceWindow allows scaling down; MaintenanceWindow describes it.
 	InMaintenanceWindow bool
 	MaintenanceWindow   string
@@ -142,13 +147,19 @@ func Evaluate(in Input) Decision {
 	switch {
 	case len(in.ScaleUp) > 0:
 		d.Action = ActionScaleUp
-	case len(in.ScaleDown) > 0:
+	case len(in.ScaleDown) > 0 || in.PeakScaleDown != "":
 		d.Action, firing, dir = ActionScaleDown, in.ScaleDown, -1
+	case in.PeakNotMet != "":
+		return d.noChange("no scale up alarm in ALARM; scale down rules not met in the peak hours: " + in.PeakNotMet)
 	default:
 		return d.noChange("no scaling alarm in ALARM")
 	}
 
 	var reasons []string
+	if in.PeakScaleDown != "" && len(firing) == 0 {
+		d.Triggers = append(d.Triggers, "peak_hours")
+		reasons = append(reasons, in.PeakScaleDown)
+	}
 	for _, a := range firing {
 		d.Triggers = append(d.Triggers, a.Name)
 		reasons = append(reasons, fmt.Sprintf("%s in ALARM since %s", a.Name, a.UpdatedAt.UTC().Format(time.RFC3339)))

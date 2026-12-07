@@ -1,0 +1,38 @@
+{
+  "db_instance_id": "CHANGE-ME",
+  "enabled": true,
+  "mode": "simulation",
+  "baseline_class": "db.r6g.xlarge",
+  "max_steps_up": 2,
+  "max_steps_down": 2,
+  "apply_immediately": true,
+  "cooldown_minutes": 15,
+  "scale_up": {
+    "cpu": [
+      {"above_pct": 85, "minutes": 20},
+      {"above_pct": 95, "minutes": 15},
+      {"above_pct": 99, "minutes": 10}
+    ],
+    "memory": [
+      {"above_pct": 85, "minutes": 20},
+      {"above_pct": 95, "minutes": 15}
+    ],
+    "connections": [
+      {"above_pct": 95, "minutes": 10}
+    ]
+  },
+  "scale_down": {
+    "peak_hours": {
+      "start": "02:00",
+      "end": "18:00",
+      "timezone": "America/Sao_Paulo",
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "lookback_days": 7
+    },
+    "cpu": {"below_pct": 30},
+    "connections": {"below_pct": 50},
+    "swap": {"max_mb": 64},
+    "iops": {"below_pct": 50},
+    "free_memory": {"above_pct": 25}
+  }
+}

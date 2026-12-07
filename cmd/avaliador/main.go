@@ -24,6 +24,7 @@ import (
 	"rds-scheduler/internal/env"
 	"rds-scheduler/internal/evaluator"
 	"rds-scheduler/internal/notify"
+	"rds-scheduler/internal/peak"
 	"rds-scheduler/internal/rdsx"
 	"rds-scheduler/internal/sfnx"
 	"rds-scheduler/internal/store"
@@ -82,13 +83,15 @@ func build(ctx context.Context, log *slog.Logger) (*evaluator.Evaluator, error) 
 		return nil, fmt.Errorf("load AWS config: %w", err)
 	}
 
+	cw := cloudwatch.NewFromConfig(cfg)
 	ev := &evaluator.Evaluator{
-		Store:  store.New(env.DynamoDB(cfg), table),
-		RDS:    rdsx.New(rds.NewFromConfig(cfg)),
-		Alarms: alarms.NewReader(cloudwatch.NewFromConfig(cfg), prefix),
-		Audit:  audit.New(log),
-		Notify: notifier,
-		Now:    time.Now,
+		Store:   store.New(env.DynamoDB(cfg), table),
+		RDS:     rdsx.New(rds.NewFromConfig(cfg)),
+		Alarms:  alarms.NewReader(cw, prefix),
+		Metrics: peak.NewFetcher(cw),
+		Audit:   audit.New(log),
+		Notify:  notifier,
+		Now:     time.Now,
 		Config: evaluator.Config{
 			AlarmPrefix:     prefix,
 			Concurrency:     concurrency,

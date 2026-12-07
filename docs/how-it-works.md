@@ -93,10 +93,83 @@ If both directions hold at the same time, **scaling up wins**.
 | Metric | Rule | Alarm |
 |---|---|---|
 | CPU | < 30% for 2 h | `down-cpu` |
-| Memory (in use) | < 35% for 2 h | `down-memory` |
 | Connections | <= 50% of the connection limit for 2 h (the limit is twice the connected sessions) | `down-connections` |
+| Swap | `SwapUsage` <= 64 MiB for 2 h (maximum of each 5 min) | `down-swap` |
+| IOPS | `ReadIOPS + WriteIOPS` < 50% of the volume IOPS for 2 h | `down-iops` |
+| Free memory | `FreeableMemory` > 25% of the **target class** memory for 2 h | `down-free-memory` |
 
 The full alarm name is `rds-scheduler-<db>-<alarm>`.
+
+The last three rules answer "does the current load fit in the smaller class?"
+better than memory usage alone:
+
+- **Volume IOPS**: on `io1`/`io2`/`gp3`, the provisioned IOPS (on `gp3`, RDS
+  reports the baseline: 3,000, or 12,000 from 400 GiB on some engines); on
+  `gp2`, the baseline of 3 IOPS per GiB (min 100, max 64,000), without burst.
+  Magnetic storage (`standard`) has no baseline IOPS: a policy with `iops` on
+  such a database fails in the evaluator.
+- **Free memory of the target class**: what the database uses today must fit
+  in the smaller class with room to spare. E.g. from `db.r6g.xlarge` (32 GiB) to
+  `db.r6g.large` (16 GiB), free memory must stay above 4 GiB. The target class
+  is the one the scale down would pick (limits, `allowed_classes` and classes
+  RDS offers); with no smaller class possible, the rule never holds.
+- **Swap**: idle databases often keep a few MiB of swap untouched for days, so
+  "swap = 0" would block the scale down forever. The rule accepts up to `max_mb`
+  (64 MiB in the default rules); `max_mb` missing or 0 = no swap at all.
+
+The old rule "memory in use < 35% for 2 h" (`memory` in `scale_down`) is still
+supported, but it is no longer in the default rules.
+
+### Scale down over the peak hours (`peak_hours`)
+
+The maintenance window is usually at night, when any database looks idle: the
+2 h before it do not show whether the smaller class holds the day. With
+`peak_hours` in the policy, the scale-down rules are evaluated **only within the
+peak hours** given by the database owners, and the change still happens **in
+the maintenance window**:
+
+```
+02:00 ──────── peak hours (owners) ──────── 18:00        20:00 maintenance window
+      every scale-down rule, every 5 min point                └─► scale down
+```
+
+```json
+"scale_down": {
+  "peak_hours": {"start": "02:00", "end": "18:00", "timezone": "America/Sao_Paulo",
+                 "days": ["mon", "tue", "wed", "thu", "fri"], "lookback_days": 7},
+  "cpu": {"below_pct": 30},
+  "connections": {"below_pct": 50},
+  "swap": {"max_mb": 64},
+  "iops": {"below_pct": 50},
+  "free_memory": {"above_pct": 25}
+}
+```
+
+- **Which periods**: every peak period on the `days` (default Mon–Fri) within the
+  last `lookback_days` days (default 7, max 31, today included) that has
+  already ended. **All** of them must pass: one quiet holiday is not enough.
+- **How it measures**: every 5 min average of every period must meet every rule
+  (swap: the maximum of each 5 min). If a period misses more than 10% of its
+  points, it does not scale down (missing data never allows it).
+- **Current class only**: every evaluated period must have run on the current
+  class. After a change (automatic or manual), the database needs
+  `lookback_days` days of peak on the new class before scaling down again: **at
+  most one size per observation period**.
+- **No `minutes`**: the rules have no window of their own (the peak is the window).
+- **No scale-down alarms**: CloudWatch cannot evaluate only part of the day. The
+  evaluator reads the metrics with `GetMetricData`, once when each peak period
+  ends (the result is kept in the database state, fields `peak_*`), and reuses
+  it until the next period, a class change or a rule change.
+- **Notice**: when the peak passes the rules outside the window, Teams gets
+  "Scale down previsto" (scale down planned) with the target class and the time
+  of the next window (once; again only if the situation changes). In
+  `simulation`, the notice says it will only be simulated.
+- Scale up does not change: alarms, at any time.
+- **Pick a start after the database is warm.** A database started every morning
+  by an instance scheduler usually has a CPU spike while it boots; a peak that
+  includes it never passes the CPU rule.
+
+The template is in `examples/templates/default-rules-peak-hours.json`.
 
 ### How each rule is measured
 
@@ -120,8 +193,9 @@ The full alarm name is `rds-scheduler-<db>-<alarm>`.
 
 ### Thresholds that depend on the class
 
-Memory and connection thresholds **change with the class** (memory and the
-connection limit double with each size). So:
+Memory, connection, IOPS and free-memory thresholds **change with the class**
+(or with the storage, for IOPS) (memory and the connection limit double with
+each size). So:
 
 1. Terraform creates these alarms with a threshold that **never fires**.
 2. On every run, the evaluator computes the right threshold for the current
@@ -129,9 +203,9 @@ connection limit double with each size). So:
 3. In the run where a threshold changes, the evaluator **does not decide** (the
    alarm state still reflects the old threshold) and evaluates again on the next run.
 
-So right after a `terraform apply`, and after every class change, the memory
-and connection rules take effect within ~5 min. CPU thresholds are fixed and
-live in Terraform.
+So right after a `terraform apply`, and after every class change, the memory,
+connection, IOPS and free-memory rules take effect within ~5 min. CPU and swap
+thresholds are fixed and live in Terraform.
 
 ---
 
@@ -218,6 +292,7 @@ The error `Property 'type' must be 'AdaptiveCard'` means the flow expects `card`
 | Change completed | green | the same + duration and end of the cooldown |
 | Change failed | red | the same + error and what to do (e.g. database locked for review) |
 | Simulation (`mode: simulation`) | yellow | "SIMULAÇÃO": the change that would be made, marked as not applied, and the reason. Once when the condition starts (or changes target), not on every run |
+| Scale down planned (`peak_hours`) | blue | "Scale down previsto": the peak hours passed the rules; target class and the next maintenance window. Once, outside the window |
 
 It also notifies when the evaluator decided to scale but could not start Step
 Functions. A failure to send a notification is logged and **never** stops the
@@ -353,8 +428,10 @@ template with the default rules is in `examples/templates/default-rules.json`.
   },
   "scale_down": {
     "cpu": {"below_pct": 30, "minutes": 120},
-    "memory": {"below_pct": 35, "minutes": 120},
-    "connections": {"below_pct": 50, "minutes": 120}
+    "connections": {"below_pct": 50, "minutes": 120},
+    "swap": {"max_mb": 64, "minutes": 120},
+    "iops": {"below_pct": 50, "minutes": 120},
+    "free_memory": {"above_pct": 25, "minutes": 120}
   }
 }
 ```
@@ -370,7 +447,8 @@ template with the default rules is in `examples/templates/default-rules.json`.
 | `cooldown_minutes` | Wait after a change (see "Cooldown"). |
 | `max_connections` | Optional: connection limit, instead of the one read from the parameter group. |
 | `scale_up.cpu` / `memory` / `connections` | Lists of scale-up rules (any one is enough). `above_pct` + `minutes` (+ optional `datapoints`). |
-| `scale_down` | Optional (without it, the database only scales up). Scale-down rules, all together: `below_pct` + `minutes` (above 60 min, a multiple of 5). |
+| `scale_down` | Optional (without it, the database only scales up). Scale-down rules, all together, each optional: `cpu`, `memory`, `connections` and `iops` with `below_pct`; `free_memory` with `above_pct` (of the target class memory); `swap` with `max_mb` (MiB tolerated, default 0). All with `minutes` (above 60 min, a multiple of 5) and optional `datapoints`, except with `peak_hours`. |
+| `scale_down.peak_hours` | Optional: evaluates the scale down over the peak hours (see "Scale down over the peak hours"): `start`/`end` (`HH:MM`, multiples of 5 min; `end` <= `start` = ends the next day), `timezone`, `days` (default Mon–Fri), `lookback_days` (default 7). |
 
 Unknown fields are **rejected** (catches typos), and the test
 `internal/policy/files_test.go` validates every policy file in the repository.
@@ -436,8 +514,8 @@ Where to look:
   scaling down and trigger the scale-up rule. Review databases with many
   connections.
 - **Oracle memory**: with `memory_target` at 3/4 of the RAM, memory in use stays
-  around 75–80% on any class, so the memory scale-down rule never holds.
-  Consider removing `memory` from `scale_down` for Oracle databases.
+  around 75–80% on any class, so the old `memory` scale-down rule never holds.
+  The default rules use `free_memory`, `swap` and `iops` instead.
 - **The maintenance window must be longer than the schedule interval** (5 min).
   The change starts inside the window but may finish after it.
 - **`t3`/`t4g` instances** use CPU credits: without credits (`standard` mode), CPU
@@ -447,7 +525,9 @@ Where to look:
 
 ## Cost
 
-About US$ 2 per database per month: 9 metric alarms (~US$ 0.90), 2 composites
-(~US$ 1.00) and Lambda/DynamoDB (cents). The relevant cost is the **larger
+About US$ 2.20 per database per month: 11 metric alarms, the IOPS one billed as
+2 metrics (~US$ 1.20), 2 composites (~US$ 1.00) and Lambda/DynamoDB (cents).
+With `peak_hours` there are no scale-down alarms (one composite and 5 metric
+alarms less) and a few `GetMetricData` calls per day. The relevant cost is the **larger
 instance** while the database stays scaled up; scaling down in the maintenance
 window gives that back.

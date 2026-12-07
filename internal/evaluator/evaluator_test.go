@@ -14,6 +14,7 @@ import (
 	"rds-scheduler/internal/audit"
 	"rds-scheduler/internal/decision"
 	"rds-scheduler/internal/notify"
+	"rds-scheduler/internal/peak"
 	"rds-scheduler/internal/policy"
 	"rds-scheduler/internal/rdsx"
 	"rds-scheduler/internal/store"
@@ -117,7 +118,7 @@ func testPolicy(mode policy.Mode) policy.Policy {
 func alarmStates(p policy.Policy, cpuState string) *fakeAlarms {
 	f := &fakeAlarms{states: map[string]alarms.Alarm{}}
 	for _, r := range alarms.Rules("rds-scheduler", p) {
-		f.states[r.Name] = alarms.Alarm{Name: r.Name, State: "OK", Threshold: r.Threshold(2*gib, 200)}
+		f.states[r.Name] = alarms.Alarm{Name: r.Name, State: "OK", Threshold: r.Threshold(alarms.Capacity{MemoryBytes: 2 * gib, MaxConnections: 200, TargetMemoryBytes: 1 * gib, IOPS: 3000})}
 	}
 	f.setState(scaleUp, cpuState)
 	f.setState(cpuUp, cpuState)
@@ -399,5 +400,152 @@ func TestAutomaticDoesNotNotifySimulation(t *testing.T) {
 	}
 	if len(n.sent) != 0 {
 		t.Fatalf("sent %v", n.sent)
+	}
+}
+
+func TestScaleDownPreconditionThresholds(t *testing.T) {
+	p := testPolicy(policy.ModeAutomatic)
+	p.ScaleDown.Swap = &policy.Rule{Minutes: 120}
+	p.ScaleDown.IOPS = &policy.Rule{BelowPct: 50, Minutes: 120}
+	p.ScaleDown.FreeMemory = &policy.Rule{AbovePct: 25, Minutes: 120}
+	const (
+		iopsDown = "rds-scheduler-my-database-down-iops"
+		freeDown = "rds-scheduler-my-database-down-free-memory"
+		swapDown = "rds-scheduler-my-database-down-swap"
+	)
+	ev, _, _ := setup(p, "OK")
+	ev.RDS = fakeRDS{inst: rdsx.Instance{
+		Instance:    decision.Instance{Class: "db.t3.medium", Status: "available"},
+		StorageType: "gp2", AllocatedStorage: 100,
+	}}
+	ev.Run(context.Background())
+	set := ev.Alarms.(*fakeAlarms).set
+	// gp2 100 GiB = 300 IOPS; a db.t3.medium (4 GiB) scales down to a db.t3.small (2 GiB).
+	if set[iopsDown] != 150 || !alarms.SameThreshold(set[freeDown], 0.5*gib) {
+		t.Fatalf("set = %v", set)
+	}
+	if _, ok := set[swapDown]; ok {
+		t.Error("the swap threshold is fixed by Terraform")
+	}
+
+	// At the smallest allowed class there is no target: the rule never breaches.
+	ev, _, _ = setup(p, "OK")
+	ev.RDS = fakeRDS{inst: rdsx.Instance{
+		Instance:    decision.Instance{Class: "db.t3.micro", Status: "available"},
+		StorageType: "gp3", AllocatedStorage: 20, IOPS: 3000,
+	}}
+	ev.Run(context.Background())
+	if got := ev.Alarms.(*fakeAlarms).set[freeDown]; got != alarms.NeverBreaches {
+		t.Fatalf("free memory threshold at the minimum = %v", got)
+	}
+}
+
+type fakeMetrics struct {
+	calls int
+	value map[string]float64
+}
+
+func (f *fakeMetrics) Fetch(_ context.Context, _ string, metrics []string, start, end time.Time) (map[string][]peak.Point, error) {
+	f.calls++
+	out := map[string][]peak.Point{}
+	for _, m := range metrics {
+		for at := start; at.Before(end); at = at.Add(peak.Step) {
+			out[m] = append(out[m], peak.Point{At: at, Value: f.value[m]})
+		}
+	}
+	return out, nil
+}
+
+// peakSetup evaluates a db.t3.small with peak hours 02:00-16:00 in São Paulo;
+// now is Tuesday 17:00 there, after the peak of the day.
+func peakSetup(t *testing.T, mw string) (*Evaluator, *fakeStore, *fakeMetrics, *fakeNotifier) {
+	t.Helper()
+	p := testPolicy(policy.ModeAutomatic)
+	p.ScaleDown = &policy.ScaleDown{
+		CPU:        &policy.Rule{BelowPct: 30},
+		Swap:       &policy.Rule{MaxMB: 64},
+		FreeMemory: &policy.Rule{AbovePct: 25},
+		PeakHours: &policy.PeakHours{Start: "02:00", End: "16:00", Timezone: "America/Sao_Paulo",
+			Days: policy.DefaultPeakDays, LookbackDays: 7},
+	}
+	ev, st, _ := setup(p, "OK")
+	ev.RDS = fakeRDS{inst: rdsx.Instance{
+		Instance:          decision.Instance{Class: "db.t3.small", Status: "available"},
+		MaintenanceWindow: mw,
+	}}
+	m := &fakeMetrics{value: map[string]float64{alarms.CPU: 12, alarms.Swap: 8 << 20, alarms.FreeMemory: 0.9 * gib}}
+	n := &fakeNotifier{}
+	ev.Metrics, ev.Notify, ev.Starter = m, n, &fakeStarter{}
+	return ev, st, m, n
+}
+
+// remember copies what the evaluator recorded into the state it reads next.
+func remember(st *fakeStore) {
+	r := st.recorded["my-database"]
+	st.state.KnownClass, st.state.LastOutcome, st.state.LastAction = r.KnownClass, r.Outcome, r.Action
+	if pc := r.Peak; pc != nil {
+		st.state.PeakKey, st.state.PeakThrough, st.state.PeakOK, st.state.PeakReason = pc.Key, pc.Through, pc.OK, pc.Reason
+	}
+}
+
+func TestPeakHoursPlansScaleDownForTheWindow(t *testing.T) {
+	ev, st, m, n := peakSetup(t, "sun:05:00-sun:05:30")
+
+	// Outside the window: blocked, announced once, CloudWatch read once.
+	for range 3 {
+		if s, _ := ev.Run(context.Background()); s.Outcomes["blocked"] != 1 {
+			t.Fatalf("summary = %+v, recorded = %+v", s, st.recorded)
+		}
+		remember(st)
+	}
+	r := st.recorded["my-database"]
+	if r.Action != "scale_down" || !strings.Contains(r.Reason, "met in all 5 peak periods") {
+		t.Fatalf("recorded = %+v", r)
+	}
+	if m.calls != 1 {
+		t.Errorf("metrics read %d times, want 1 (cached in the state)", m.calls)
+	}
+	if len(n.sent) != 1 || !strings.Contains(n.sent[0].Title, "previsto") {
+		t.Fatalf("notifications = %+v", n.sent)
+	}
+	if f := n.sent[0].Facts; f[1].Value != "db.t3.small → db.t3.micro" || f[2].Value != "2026-11-01 02:00 -03" {
+		t.Errorf("facts = %+v", f)
+	}
+
+	// Inside the window it scales down.
+	ev.RDS = fakeRDS{inst: rdsx.Instance{
+		Instance:          decision.Instance{Class: "db.t3.small", Status: "available"},
+		MaintenanceWindow: "tue:19:45-tue:20:15",
+	}}
+	if s, _ := ev.Run(context.Background()); s.Outcomes["scale_requested"] != 1 {
+		t.Fatalf("in window: %+v", s)
+	}
+	if d := ev.Starter.(*fakeStarter).started[0]; d.TargetClass != "db.t3.micro" || d.Triggers[0] != "peak_hours" {
+		t.Fatalf("started = %+v", d)
+	}
+}
+
+func TestPeakHoursRulesNotMet(t *testing.T) {
+	ev, st, m, n := peakSetup(t, "tue:19:45-tue:20:15")
+	m.value[alarms.CPU] = 45
+	if s, _ := ev.Run(context.Background()); s.Outcomes["no_change"] != 1 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if r := st.recorded["my-database"]; !strings.Contains(r.Reason, "not met in the peak hours: CPU was 45.0%") {
+		t.Fatalf("reason = %q", r.Reason)
+	}
+	if len(n.sent) != 0 {
+		t.Errorf("notifications = %+v", n.sent)
+	}
+}
+
+func TestPeakHoursNeedTheWholeLookbackOnTheCurrentClass(t *testing.T) {
+	ev, st, m, _ := peakSetup(t, "tue:19:45-tue:20:15")
+	st.state.LastScalingAt = time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC)
+	if s, _ := ev.Run(context.Background()); s.Outcomes["no_change"] != 1 || m.calls != 0 {
+		t.Fatalf("summary = %+v, metric calls = %d", s, m.calls)
+	}
+	if r := st.recorded["my-database"]; !strings.Contains(r.Reason, "db.t3.small runs only since 2026-10-25 09:00 -03") {
+		t.Fatalf("reason = %q", r.Reason)
 	}
 }

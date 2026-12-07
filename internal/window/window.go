@@ -67,6 +67,18 @@ func (w Window) Contains(t time.Time) bool {
 	return at >= w.start || at < w.end
 }
 
+// Next returns the next start of the window after t.
+func (w Window) Next(t time.Time) time.Time {
+	t = t.UTC()
+	y, m, d := t.Date()
+	sunday := time.Date(y, m, d-int(t.Weekday()), 0, 0, 0, 0, time.UTC)
+	start := sunday.Add(w.start)
+	for !start.After(t) {
+		start = start.Add(week)
+	}
+	return start
+}
+
 // Length is the duration of the window.
 func (w Window) Length() time.Duration { return ((w.end-w.start)%week + week) % week }
 

@@ -21,7 +21,10 @@ const valid = `{
   "scale_down": {
     "cpu": {"below_pct": 30, "minutes": 120},
     "memory": {"below_pct": 35, "minutes": 120},
-    "connections": {"below_pct": 50, "minutes": 120}
+    "connections": {"below_pct": 50, "minutes": 120},
+    "swap": {"minutes": 120},
+    "iops": {"below_pct": 50, "minutes": 120},
+    "free_memory": {"above_pct": 25, "minutes": 120}
   }
 }`
 
@@ -87,6 +90,15 @@ func TestValidate(t *testing.T) {
 		{"up rule with below", func(p *Policy) { p.ScaleUp.CPU = []Rule{{BelowPct: 10, Minutes: 10}} }},
 		{"down rule with above", func(p *Policy) { p.ScaleDown.CPU = &Rule{AbovePct: 10, Minutes: 120} }},
 		{"empty scale down", func(p *Policy) { p.ScaleDown = &ScaleDown{} }},
+		{"swap with pct", func(p *Policy) { p.ScaleDown.Swap = &Rule{BelowPct: 1, Minutes: 120} }},
+		{"iops with above", func(p *Policy) { p.ScaleDown.IOPS = &Rule{AbovePct: 50, Minutes: 120} }},
+		{"free memory with below", func(p *Policy) { p.ScaleDown.FreeMemory = &Rule{BelowPct: 25, Minutes: 120} }},
+		{"free memory without pct", func(p *Policy) { p.ScaleDown.FreeMemory = &Rule{Minutes: 120} }},
+		{"max_mb outside swap", func(p *Policy) { p.ScaleDown.CPU = &Rule{BelowPct: 30, Minutes: 120, MaxMB: 1} }},
+		{"negative max_mb", func(p *Policy) { p.ScaleDown.Swap = &Rule{Minutes: 120, MaxMB: -1} }},
+		{"peak with minutes", func(p *Policy) {
+			p.ScaleDown.PeakHours = &PeakHours{Start: "02:00", End: "18:00", Timezone: "UTC", LookbackDays: 7}
+		}},
 		{"negative max connections", func(p *Policy) { p.MaxConnections = -1 }},
 	}
 	for _, tt := range tests {
@@ -97,6 +109,14 @@ func TestValidate(t *testing.T) {
 		if err := p.Validate(); err == nil {
 			t.Errorf("%s: expected validation error", tt.name)
 		}
+	}
+}
+
+func TestScaleDownOnlyNewRules(t *testing.T) {
+	p, _ := Parse([]byte(valid))
+	p.ScaleDown = &ScaleDown{Swap: &Rule{Minutes: 120}}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("swap only: %v", err)
 	}
 }
 
@@ -132,6 +152,45 @@ func TestAllows(t *testing.T) {
 		c, _ := classes.Parse(name)
 		if got := p.Allows(c); got != want {
 			t.Errorf("Allows(%s) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+const peakPolicy = `{
+  "db_instance_id": "orders-db",
+  "enabled": true,
+  "baseline_class": "db.r6g.2xlarge",
+  "apply_immediately": true,
+  "scale_up": {"cpu": [{"above_pct": 85, "minutes": 20}]},
+  "scale_down": {
+    "peak_hours": {"start": "02:00", "end": "18:00", "timezone": "America/Sao_Paulo"},
+    "cpu": {"below_pct": 30},
+    "swap": {"max_mb": 64},
+    "free_memory": {"above_pct": 25}
+  }
+}`
+
+func TestPeakHours(t *testing.T) {
+	p, err := Parse([]byte(peakPolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := p.ScaleDown.PeakHours
+	if h.LookbackDays != 7 || strings.Join(h.Days, ",") != "mon,tue,wed,thu,fri" {
+		t.Fatalf("defaults: %+v", h)
+	}
+	for name, mutate := range map[string]func(*PeakHours){
+		"bad start":    func(h *PeakHours) { h.Start = "2h" },
+		"not 5 min":    func(h *PeakHours) { h.End = "18:03" },
+		"equal":        func(h *PeakHours) { h.End = h.Start },
+		"bad timezone": func(h *PeakHours) { h.Timezone = "Mars/Base" },
+		"bad day":      func(h *PeakHours) { h.Days = []string{"monday"} },
+		"lookback":     func(h *PeakHours) { h.LookbackDays = 40 },
+	} {
+		q, _ := Parse([]byte(peakPolicy))
+		mutate(q.ScaleDown.PeakHours)
+		if err := q.Validate(); err == nil {
+			t.Errorf("%s: expected error", name)
 		}
 	}
 }

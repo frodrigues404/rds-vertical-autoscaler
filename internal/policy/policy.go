@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"rds-scheduler/internal/classes"
 )
@@ -59,8 +61,11 @@ type Policy struct {
 type Rule struct {
 	AbovePct   float64 `json:"above_pct,omitempty"`
 	BelowPct   float64 `json:"below_pct,omitempty"`
-	Minutes    int     `json:"minutes"`
+	Minutes    int     `json:"minutes,omitempty"`
 	Datapoints int     `json:"datapoints,omitempty"`
+	// MaxMB is the swap rule tolerance: the swap in use may not exceed it.
+	// Zero means no swap at all.
+	MaxMB float64 `json:"max_mb,omitempty"`
 }
 
 // Pct returns the threshold of the rule, whichever side it uses.
@@ -101,6 +106,115 @@ type ScaleDown struct {
 	CPU         *Rule `json:"cpu,omitempty"`
 	Memory      *Rule `json:"memory,omitempty"`
 	Connections *Rule `json:"connections,omitempty"`
+	// Swap holds while the instance uses no swap at all (SwapUsage = 0). It
+	// takes only minutes (and datapoints).
+	Swap *Rule `json:"swap,omitempty"`
+	// IOPS holds while ReadIOPS + WriteIOPS stay below_pct of the IOPS of the
+	// volume: the provisioned IOPS (io1, io2, gp3) or the gp2 baseline.
+	IOPS *Rule `json:"iops,omitempty"`
+	// FreeMemory holds while FreeableMemory stays above above_pct of the
+	// memory of the class the instance would scale down to, so the smaller
+	// class still has room for what the instance uses now.
+	FreeMemory *Rule `json:"free_memory,omitempty"`
+	// PeakHours, when set, evaluates the rules only inside the peak hours of
+	// the instance (every 5 minute point of every peak period of the last
+	// days) instead of over the last minutes of each rule, so the quiet
+	// night before the maintenance window does not decide alone. The rules
+	// then take no minutes.
+	PeakHours *PeakHours `json:"peak_hours,omitempty"`
+}
+
+// PeakHours is the daily busy period of an instance, given by its owners.
+type PeakHours struct {
+	// Start and End are "HH:MM" in Timezone, multiples of 5 minutes. An End
+	// at or before Start ends on the next day.
+	Start    string `json:"start"`
+	End      string `json:"end"`
+	Timezone string `json:"timezone"`
+	// Days are the weekdays (of the start) with a peak; default mon to fri.
+	Days []string `json:"days,omitempty"`
+	// LookbackDays is how many days back (today included) are evaluated;
+	// every peak period in them must meet the rules. Default 7.
+	LookbackDays int `json:"lookback_days,omitempty"`
+}
+
+// Peak defaults and limits.
+const (
+	DefaultLookbackDays = 7
+	// MaxLookbackDays keeps the 5 minute CloudWatch data (kept 63 days) and
+	// a single GetMetricData call within limits.
+	MaxLookbackDays = 31
+)
+
+// DefaultPeakDays are the peak weekdays when none are given.
+var DefaultPeakDays = []string{"mon", "tue", "wed", "thu", "fri"}
+
+// Weekdays maps the day names used in policies.
+var Weekdays = map[string]time.Weekday{
+	"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
+	"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
+}
+
+// ClockMinutes parses "HH:MM" into minutes after midnight.
+func ClockMinutes(s string) (int, error) {
+	t, err := time.Parse("15:04", s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid time %q, want HH:MM", s)
+	}
+	return t.Hour()*60 + t.Minute(), nil
+}
+
+func (h PeakHours) validate() error {
+	var errs []error
+	check := func(ok bool, format string, args ...any) {
+		if !ok {
+			errs = append(errs, fmt.Errorf("scale_down.peak_hours: "+format, args...))
+		}
+	}
+	for _, v := range []string{h.Start, h.End} {
+		m, err := ClockMinutes(v)
+		check(err == nil, "%v", err)
+		check(err != nil || m%5 == 0, "%s is not a multiple of 5 minutes", v)
+	}
+	check(h.Start != h.End, "start and end are equal")
+	_, err := time.LoadLocation(h.Timezone)
+	check(h.Timezone != "" && err == nil, "invalid timezone %q", h.Timezone)
+	for _, d := range h.Days {
+		_, ok := Weekdays[d]
+		check(ok, "invalid day %q (use sun, mon, ..., sat)", d)
+	}
+	check(h.LookbackDays >= 1 && h.LookbackDays <= MaxLookbackDays, "lookback_days must be in [1, %d]", MaxLookbackDays)
+	return errors.Join(errs...)
+}
+
+// rules returns the configured rules by JSON name, with the threshold side
+// each one takes.
+func (d ScaleDown) rules() []namedRule {
+	all := []namedRule{
+		{"cpu", d.CPU, sideBelow}, {"memory", d.Memory, sideBelow}, {"connections", d.Connections, sideBelow},
+		{"swap", d.Swap, sideNone}, {"iops", d.IOPS, sideBelow}, {"free_memory", d.FreeMemory, sideAbove},
+	}
+	var out []namedRule
+	for _, r := range all {
+		if r.rule != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+type side int
+
+const (
+	sideNone side = iota
+	sideAbove
+	sideBelow
+)
+
+type namedRule struct {
+	name string
+	rule *Rule
+	side side
 }
 
 // UsesConnections reports whether any rule needs the connection limit.
@@ -124,6 +238,15 @@ func Parse(data []byte) (Policy, error) {
 	}
 	if p.MaxStepsDown == 0 {
 		p.MaxStepsDown = DefaultMaxSteps
+	}
+	if p.ScaleDown != nil && p.ScaleDown.PeakHours != nil {
+		h := p.ScaleDown.PeakHours
+		if len(h.Days) == 0 {
+			h.Days = slices.Clone(DefaultPeakDays)
+		}
+		if h.LookbackDays == 0 {
+			h.LookbackDays = DefaultLookbackDays
+		}
 	}
 	if err := p.Validate(); err != nil {
 		return Policy{}, fmt.Errorf("policy %q: %w", p.DBInstanceID, err)
@@ -203,34 +326,48 @@ func (p Policy) Validate() error {
 	check(len(up.CPU)+len(up.Memory)+len(up.Connections) > 0, "scale_up needs at least one rule")
 	for name, rules := range map[string][]Rule{"cpu": up.CPU, "memory": up.Memory, "connections": up.Connections} {
 		for i, r := range rules {
-			errs = append(errs, r.validate(fmt.Sprintf("scale_up.%s[%d]", name, i), true))
+			errs = append(errs, r.validate(fmt.Sprintf("scale_up.%s[%d]", name, i), sideAbove, false))
+			check(r.MaxMB == 0, "scale_up.%s[%d]: max_mb is for the swap rule", name, i)
 		}
 	}
 	if down := p.ScaleDown; down != nil {
-		check(down.CPU != nil || down.Memory != nil || down.Connections != nil, "scale_down needs at least one rule")
-		for name, r := range map[string]*Rule{"cpu": down.CPU, "memory": down.Memory, "connections": down.Connections} {
-			if r != nil {
-				errs = append(errs, r.validate("scale_down."+name, false))
-			}
+		rules := down.rules()
+		check(len(rules) > 0, "scale_down needs at least one rule")
+		peak := down.PeakHours != nil
+		for _, r := range rules {
+			errs = append(errs, r.rule.validate("scale_down."+r.name, r.side, peak))
+			check(r.name == "swap" || r.rule.MaxMB == 0, "scale_down.%s: max_mb is for the swap rule", r.name)
+		}
+		if peak {
+			errs = append(errs, down.PeakHours.validate())
 		}
 	}
 
 	return errors.Join(errs...)
 }
 
-func (r Rule) validate(where string, up bool) error {
+// validate checks a rule. Rules evaluated over peak hours take no window.
+func (r Rule) validate(where string, s side, peak bool) error {
 	var errs []error
 	check := func(ok bool, format string, args ...any) {
 		if !ok {
 			errs = append(errs, fmt.Errorf(where+": "+format, args...))
 		}
 	}
-	if up {
-		check(r.BelowPct == 0, "scale up rules use above_pct")
+	switch s {
+	case sideAbove:
+		check(r.BelowPct == 0, "this rule uses above_pct")
 		check(r.AbovePct > 0 && r.AbovePct <= 100, "above_pct must be in (0, 100]")
-	} else {
-		check(r.AbovePct == 0, "scale down rules use below_pct")
+	case sideBelow:
+		check(r.AbovePct == 0, "this rule uses below_pct")
 		check(r.BelowPct > 0 && r.BelowPct <= 100, "below_pct must be in (0, 100]")
+	default:
+		check(r.AbovePct == 0 && r.BelowPct == 0, "this rule takes no percentage")
+		check(r.MaxMB >= 0, "max_mb must be >= 0")
+	}
+	if peak {
+		check(r.Minutes == 0 && r.Datapoints == 0, "with peak_hours the rule is evaluated over the peak hours: remove minutes and datapoints")
+		return errors.Join(errs...)
 	}
 	check(r.Minutes >= 1 && r.Minutes <= MaxRuleMinutes, "minutes must be in [1, %d]", MaxRuleMinutes)
 	check(r.Minutes <= 60 || r.Minutes%5 == 0, "minutes above 60 must be a multiple of 5")

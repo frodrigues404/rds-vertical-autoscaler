@@ -30,12 +30,19 @@ const (
 	ScaleDown = "scale-down"
 )
 
-// Metrics of the rules.
+// Metrics of the rules. Swap, IOPS and FreeMemory are scale down only.
 const (
 	CPU         = "cpu"
 	Memory      = "memory"
 	Connections = "connections"
+	Swap        = "swap"
+	IOPS        = "iops"
+	FreeMemory  = "free-memory"
 )
+
+// NeverBreaches is the threshold of a free memory rule when there is no
+// smaller class to scale down to. It matches the Terraform placeholder.
+const NeverBreaches = 1e15
 
 // StateAlarm is the CloudWatch state of a breached alarm.
 const StateAlarm = "ALARM"
@@ -51,19 +58,41 @@ type Rule struct {
 	policy.Rule
 }
 
-// ClassRelative reports whether the threshold depends on the instance class.
-func (r Rule) ClassRelative() bool { return r.Metric != CPU }
+// ClassRelative reports whether the threshold depends on the instance (its
+// class, connection limit or storage), so the evaluator sets it. CPU and
+// swap thresholds are fixed and set by Terraform.
+func (r Rule) ClassRelative() bool { return r.Metric != CPU && r.Metric != Swap }
 
-// Threshold returns the CloudWatch threshold of a class-relative rule for an
-// instance with memoryBytes of memory and the given connection limit. Memory
-// rules are on the used share, so they watch FreeableMemory against the
-// complementary share.
-func (r Rule) Threshold(memoryBytes, maxConnections float64) float64 {
+// Capacity is what the class-relative thresholds are computed from.
+type Capacity struct {
+	MemoryBytes    float64
+	MaxConnections float64
+	// TargetClass and TargetMemoryBytes are the class a scale down would
+	// pick and its memory, empty when there is none.
+	TargetClass       string
+	TargetMemoryBytes float64
+	// IOPS is the provisioned or baseline IOPS of the storage.
+	IOPS float64
+}
+
+// Threshold returns the CloudWatch threshold of a rule for an instance with
+// the given capacity. Memory rules are on the used share, so they watch
+// FreeableMemory against the complementary share.
+func (r Rule) Threshold(c Capacity) float64 {
 	switch r.Metric {
 	case Memory:
-		return (1 - r.Pct()/100) * memoryBytes
+		return (1 - r.Pct()/100) * c.MemoryBytes
 	case Connections:
-		return r.Pct() / 100 * maxConnections
+		return r.Pct() / 100 * c.MaxConnections
+	case IOPS:
+		return r.Pct() / 100 * c.IOPS
+	case FreeMemory:
+		if c.TargetMemoryBytes <= 0 {
+			return NeverBreaches
+		}
+		return r.Pct() / 100 * c.TargetMemoryBytes
+	case Swap:
+		return r.MaxMB * 1024 * 1024
 	default:
 		return r.Pct()
 	}
@@ -71,9 +100,33 @@ func (r Rule) Threshold(memoryBytes, maxConnections float64) float64 {
 
 func pct(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
+// Holds reports whether a scale down rule holds for a metric value against
+// its threshold. It matches the comparisons of the scale down alarms in
+// alarms.tf (memory watches free memory, so it holds above the threshold).
+func (r Rule) Holds(value, threshold float64) bool {
+	switch r.Metric {
+	case Memory, FreeMemory:
+		return value > threshold
+	case Connections, Swap:
+		return value <= threshold
+	default:
+		return value < threshold
+	}
+}
+
 // Rules returns the alarm rules of a policy, scale up first. Names must match
-// alarms.tf: up-<metric>-<pct>pct-<minutes>m and down-<metric>.
+// alarms.tf: up-<metric>-<pct>pct-<minutes>m and down-<metric>, where the
+// free_memory rule is down-free-memory. Scale down rules evaluated over peak
+// hours have no alarm and are left out.
 func Rules(prefix string, p policy.Policy) []Rule {
+	out := upRules(prefix, p)
+	if p.ScaleDown != nil && p.ScaleDown.PeakHours == nil {
+		out = append(out, DownRules(prefix, p)...)
+	}
+	return out
+}
+
+func upRules(prefix string, p policy.Policy) []Rule {
 	var out []Rule
 	for _, m := range []struct {
 		metric string
@@ -84,11 +137,18 @@ func Rules(prefix string, p policy.Policy) []Rule {
 			out = append(out, Rule{Name: Name(prefix, p.DBInstanceID, kind), Metric: m.metric, Up: true, Rule: r})
 		}
 	}
+	return out
+}
+
+// DownRules returns the scale down rules of a policy, with or without peak
+// hours.
+func DownRules(prefix string, p policy.Policy) []Rule {
+	var out []Rule
 	if d := p.ScaleDown; d != nil {
 		for _, m := range []struct {
 			metric string
 			rule   *policy.Rule
-		}{{CPU, d.CPU}, {Memory, d.Memory}, {Connections, d.Connections}} {
+		}{{CPU, d.CPU}, {Memory, d.Memory}, {Connections, d.Connections}, {Swap, d.Swap}, {IOPS, d.IOPS}, {FreeMemory, d.FreeMemory}} {
 			if m.rule != nil {
 				out = append(out, Rule{Name: Name(prefix, p.DBInstanceID, "down-"+m.metric), Metric: m.metric, Rule: *m.rule})
 			}
@@ -222,7 +282,7 @@ func Read(prefix string, p policy.Policy, states map[string]Alarm) (Firing, erro
 		return f, err
 	}
 	var down Alarm
-	if p.ScaleDown != nil {
+	if p.ScaleDown != nil && p.ScaleDown.PeakHours == nil {
 		if down, err = get(Name(prefix, p.DBInstanceID, ScaleDown)); err != nil {
 			return f, err
 		}

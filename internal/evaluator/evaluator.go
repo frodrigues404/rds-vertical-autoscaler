@@ -3,8 +3,10 @@ package evaluator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"rds-scheduler/internal/classes"
 	"rds-scheduler/internal/decision"
 	"rds-scheduler/internal/notify"
+	"rds-scheduler/internal/peak"
 	"rds-scheduler/internal/policy"
 	"rds-scheduler/internal/rdsx"
 	"rds-scheduler/internal/store"
@@ -41,6 +44,11 @@ type Alarms interface {
 	SetThreshold(ctx context.Context, a alarms.Alarm, threshold float64) error
 }
 
+// Metrics reads the rule metrics of the peak hours.
+type Metrics interface {
+	Fetch(ctx context.Context, id string, metrics []string, start, end time.Time) (map[string][]peak.Point, error)
+}
+
 // Starter starts the scaling workflow.
 type Starter interface {
 	Start(ctx context.Context, d decision.Decision, at time.Time) (string, error)
@@ -60,6 +68,8 @@ type Evaluator struct {
 	Store  Store
 	RDS    RDS
 	Alarms Alarms
+	// Metrics is needed by policies with peak hours.
+	Metrics Metrics
 	// Starter may be nil when the workflow is not deployed; automatic
 	// decisions then fail instead of being silently dropped.
 	Starter Starter
@@ -142,12 +152,13 @@ func (e *Evaluator) evaluate(ctx context.Context, p policy.Policy, states map[st
 	// A class change seen while nothing holds the lock was made outside the
 	// automation: start a cooldown so the new class is observed before acting.
 	cooldown := state.CooldownUntil
-	var newCooldown *time.Time
+	var newCooldown, classChangedAt *time.Time
 	if state.KnownClass != "" && state.KnownClass != inst.Class && !locked && inst.Status == "available" {
 		e.Audit.ManualChange(ctx, p, state.KnownClass, inst.Class)
 		if c := now.Add(time.Duration(p.CooldownMinutes) * time.Minute); c.After(cooldown) {
 			cooldown, newCooldown = c, &c
 		}
+		classChangedAt = &now
 	}
 
 	in := decision.Input{
@@ -160,11 +171,12 @@ func (e *Evaluator) evaluate(ctx context.Context, p policy.Policy, states map[st
 	}
 	// Thresholds follow the current class even while the instance cannot
 	// be scaled, so they are right as soon as it can.
-	updated, err := e.syncThresholds(ctx, p, inst, states)
+	capacity, updated, err := e.syncThresholds(ctx, p, inst, states)
 	if err != nil {
 		return fail("sync_thresholds", err, nil)
 	}
 
+	var peakCheck *store.PeakCheck
 	d, done := decision.Precheck(in)
 	switch {
 	case done:
@@ -181,7 +193,19 @@ func (e *Evaluator) evaluate(ctx context.Context, p policy.Policy, states map[st
 			return fail("alarms", err, nil)
 		}
 		in.ScaleUp, in.ScaleDown = firing.ScaleUp, firing.ScaleDown
-		if in.MaintenanceWindow = inst.MaintenanceWindow; len(in.ScaleDown) > 0 {
+		if p.ScaleDown != nil && p.ScaleDown.PeakHours != nil && len(in.ScaleUp) == 0 {
+			var res peak.Result
+			res, peakCheck, err = e.checkPeak(ctx, p, inst, state, capacity, now, classChangedAt)
+			if err != nil {
+				return fail("peak_hours", err, nil)
+			}
+			if res.OK {
+				in.PeakScaleDown = res.Reason
+			} else {
+				in.PeakNotMet = res.Reason
+			}
+		}
+		if in.MaintenanceWindow = inst.MaintenanceWindow; len(in.ScaleDown) > 0 || in.PeakScaleDown != "" {
 			w, err := window.Parse(inst.MaintenanceWindow)
 			if err != nil {
 				return fail("maintenance_window", err, nil)
@@ -215,15 +239,21 @@ func (e *Evaluator) evaluate(ctx context.Context, p policy.Policy, states map[st
 	if d.Outcome == decision.OutcomeSimulated && newSimulation(state, d) {
 		e.notifySimulation(ctx, d)
 	}
+	if in.PeakScaleDown != "" && d.BlockReason == decision.BlockOutsideWindow &&
+		(state.LastOutcome != string(d.Outcome) || state.LastAction != string(d.Action)) {
+		e.notifyPlanned(ctx, p, d, capacity.TargetClass, inst.MaintenanceWindow, now)
+	}
 
 	err = e.Store.RecordEvaluation(ctx, id, store.Evaluation{
-		At:            now,
-		KnownClass:    inst.Class,
-		Outcome:       outcome,
-		Action:        string(d.Action),
-		TargetClass:   d.TargetClass,
-		Reason:        d.Reason,
-		CooldownUntil: newCooldown,
+		At:             now,
+		KnownClass:     inst.Class,
+		Outcome:        outcome,
+		Action:         string(d.Action),
+		TargetClass:    d.TargetClass,
+		Reason:         d.Reason,
+		CooldownUntil:  newCooldown,
+		ClassChangedAt: classChangedAt,
+		Peak:           peakCheck,
 	})
 	if err != nil {
 		return fail("record_evaluation", fmt.Errorf("decision %s: %w", d.Outcome, err), &d)
@@ -231,21 +261,45 @@ func (e *Evaluator) evaluate(ctx context.Context, p policy.Policy, states map[st
 	return outcome
 }
 
-// syncThresholds sets the thresholds of the memory and connection alarms for
-// the current class and connection limit. It returns the updated alarms.
-func (e *Evaluator) syncThresholds(ctx context.Context, p policy.Policy, inst rdsx.Instance, states map[string]alarms.Alarm) ([]string, error) {
+// syncThresholds sets the thresholds of the alarms that depend on the
+// instance (memory, connections, IOPS, free memory of the scale down target)
+// for its current class and storage. It returns the capacity they were
+// computed from and the updated alarms.
+func (e *Evaluator) syncThresholds(ctx context.Context, p policy.Policy, inst rdsx.Instance, states map[string]alarms.Alarm) (alarms.Capacity, []string, error) {
+	var c alarms.Capacity
 	cls, err := classes.Parse(inst.Class)
 	if err != nil {
-		return nil, nil // the precheck reports unsupported classes
+		return c, nil, nil // the precheck reports unsupported classes
 	}
 	spec, err := cls.Spec()
 	if err != nil {
-		return nil, nil
+		return c, nil, nil
 	}
-	maxConn := p.MaxConnections
-	if maxConn == 0 && p.UsesConnections() {
-		if maxConn, err = e.RDS.MaxConnections(ctx, inst, spec.MemoryBytes(), spec.VCPU); err != nil {
-			return nil, err
+	c = alarms.Capacity{MemoryBytes: spec.MemoryBytes(), MaxConnections: p.MaxConnections}
+	if c.MaxConnections == 0 && p.UsesConnections() {
+		if c.MaxConnections, err = e.RDS.MaxConnections(ctx, inst, spec.MemoryBytes(), spec.VCPU); err != nil {
+			return c, nil, err
+		}
+	}
+	if p.ScaleDown != nil && p.ScaleDown.IOPS != nil {
+		if c.IOPS, err = rdsx.BaselineIOPS(inst); err != nil {
+			return c, nil, err
+		}
+	}
+	if p.ScaleDown != nil {
+		// The same choice as decision.Evaluate, so the rules are about the
+		// class the instance would actually go to.
+		orderable, err := e.RDS.Orderable(ctx, inst)
+		if err != nil {
+			return c, nil, err
+		}
+		target, ok := classes.Step(cls, -1, func(t classes.Class) bool { return p.Allows(t) && orderable[t.String()] })
+		if ok {
+			ts, err := target.Spec()
+			if err != nil {
+				return c, nil, err
+			}
+			c.TargetClass, c.TargetMemoryBytes = target.String(), ts.MemoryBytes()
 		}
 	}
 
@@ -256,19 +310,84 @@ func (e *Evaluator) syncThresholds(ctx context.Context, p policy.Policy, inst rd
 		}
 		a, ok := states[r.Name]
 		if !ok {
-			return nil, fmt.Errorf("alarm %s not found (was the policy applied with Terraform?)", r.Name)
+			return c, nil, fmt.Errorf("alarm %s not found (was the policy applied with Terraform?)", r.Name)
 		}
-		want := r.Threshold(spec.MemoryBytes(), maxConn)
+		want := r.Threshold(c)
 		if alarms.SameThreshold(a.Threshold, want) {
 			continue
 		}
 		if err := e.Alarms.SetThreshold(ctx, a, want); err != nil {
-			return nil, err
+			return c, nil, err
 		}
 		e.Audit.ThresholdUpdated(ctx, p.DBInstanceID, r.Name, inst.Class, a.Threshold, want)
 		updated = append(updated, strings.TrimPrefix(r.Name, alarms.Name(e.AlarmPrefix, p.DBInstanceID, "")))
 	}
-	return updated, nil
+	return c, updated, nil
+}
+
+// checkPeak checks the scale down rules over the peak hours. The result is
+// kept in the state and reused until a new peak period ends or the class or
+// the rules change, so CloudWatch is read about once a day. It returns the
+// check to record, nil when reused.
+func (e *Evaluator) checkPeak(ctx context.Context, p policy.Policy, inst rdsx.Instance, state store.State,
+	c alarms.Capacity, now time.Time, classChangedAt *time.Time) (peak.Result, *store.PeakCheck, error) {
+	h := *p.ScaleDown.PeakHours
+	periods, err := peak.Periods(h, now)
+	if err != nil {
+		return peak.Result{}, nil, err
+	}
+	if len(periods) == 0 {
+		return peak.Result{Reason: fmt.Sprintf("no completed peak period in the last %d days", h.LookbackDays)}, nil, nil
+	}
+	through := periods[len(periods)-1].End
+
+	rules := alarms.DownRules(e.AlarmPrefix, p)
+	thresholds := map[string]float64{}
+	var metrics []string
+	for _, r := range rules {
+		thresholds[r.Metric] = r.Threshold(c)
+		metrics = append(metrics, r.Metric)
+	}
+	rulesJSON, _ := json.Marshal(p.ScaleDown)
+	key := fmt.Sprintf("%s|%s|%v", inst.Class, rulesJSON, thresholds)
+	if state.PeakKey == key && state.PeakThrough.Equal(through) {
+		return peak.Result{OK: state.PeakOK, Reason: state.PeakReason}, nil, nil
+	}
+
+	// Every evaluated period must have run on the current class: after a
+	// change the old class measurements say nothing about the new one.
+	since := state.LastScalingAt
+	for _, t := range []time.Time{state.ClassChangedAt, ptrTime(classChangedAt)} {
+		if t.After(since) {
+			since = t
+		}
+	}
+	var res peak.Result
+	switch {
+	case c.TargetClass == "":
+		res.Reason = "no smaller allowed class to scale down to"
+	case periods[0].Start.Before(since):
+		res.Reason = fmt.Sprintf("%s runs only since %s and every peak period of the last %d days must run on it",
+			inst.Class, since.In(periods[0].Start.Location()).Format("2006-01-02 15:04 MST"), h.LookbackDays)
+	default:
+		if e.Metrics == nil {
+			return peak.Result{}, nil, errors.New("peak hours need the CloudWatch metrics reader")
+		}
+		slices.Sort(metrics)
+		data, err := e.Metrics.Fetch(ctx, p.DBInstanceID, slices.Compact(metrics), periods[0].Start, through)
+		if err != nil {
+			return peak.Result{}, nil, err
+		}
+		res = peak.Check(rules, thresholds, periods, data)
+	}
+	return res, &store.PeakCheck{Key: key, Through: through, OK: res.OK, Reason: res.Reason}, nil
+}
+
+func ptrTime(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
 }
 
 // newSimulation reports whether a simulated decision differs from the last
@@ -293,6 +412,36 @@ func (e *Evaluator) notifySimulation(ctx context.Context, d decision.Decision) {
 			{Title: "Classe", Value: d.CurrentClass + " → " + d.TargetClass + " (não aplicada)"},
 			{Title: "Modo", Value: "simulação"},
 			{Title: "Motivo", Value: d.Reason},
+		},
+	})
+	if err != nil {
+		e.Audit.Error(ctx, d.DBInstanceID, "notify", err, &d)
+	}
+}
+
+// notifyPlanned announces, once, a scale down that the peak hours allow and
+// that waits for the maintenance window.
+func (e *Evaluator) notifyPlanned(ctx context.Context, p policy.Policy, d decision.Decision, target, mw string, now time.Time) {
+	if e.Notify == nil {
+		return
+	}
+	when := mw
+	if w, err := window.Parse(mw); err == nil {
+		loc, _ := time.LoadLocation(p.ScaleDown.PeakHours.Timezone)
+		when = w.Next(now).In(loc).Format("2006-01-02 15:04 MST")
+	}
+	title, summary := fmt.Sprintf("RDS Scale down previsto: %s", d.DBInstanceID),
+		"O banco atendeu às regras de descida em todo o horário de pico. A troca será feita na próxima janela de manutenção, se nada mudar até lá."
+	if d.Mode != policy.ModeAutomatic {
+		title, summary = "SIMULAÇÃO – "+title, "Apenas simulação: na janela de manutenção a troca será só registrada, não aplicada."
+	}
+	err := e.Notify.Notify(ctx, notify.Message{
+		Level: notify.LevelInfo, Title: title, Summary: summary,
+		Facts: []notify.Fact{
+			{Title: "Instância", Value: d.DBInstanceID},
+			{Title: "Classe", Value: d.CurrentClass + " → " + target},
+			{Title: "Janela", Value: when},
+			{Title: "Motivo", Value: p.ScaleDown.PeakHours.Start + "–" + p.ScaleDown.PeakHours.End + " (" + p.ScaleDown.PeakHours.Timezone + "): " + d.Reason},
 		},
 	})
 	if err != nil {

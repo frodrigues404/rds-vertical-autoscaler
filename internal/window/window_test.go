@@ -44,3 +44,14 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestNext(t *testing.T) {
+	w, _ := Parse("mon:23:00-tue:00:00")
+	mon := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	if got := w.Next(mon); !got.Equal(time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC)) {
+		t.Errorf("same day: %v", got)
+	}
+	if got := w.Next(mon.Add(11*time.Hour + 30*time.Minute)); !got.Equal(time.Date(2026, 12, 14, 23, 0, 0, 0, time.UTC)) {
+		t.Errorf("inside the window: %v", got)
+	}
+}

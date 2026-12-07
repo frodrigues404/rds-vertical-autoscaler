@@ -40,7 +40,8 @@ data "aws_iam_policy_document" "avaliador" {
   }
   statement {
     # Does not support resource-level permissions.
-    actions   = ["rds:DescribeOrderableDBInstanceOptions", "cloudwatch:DescribeAlarms"]
+    # GetMetricData: scale down rules over the peak hours.
+    actions   = ["rds:DescribeOrderableDBInstanceOptions", "cloudwatch:DescribeAlarms", "cloudwatch:GetMetricData"]
     resources = ["*"]
   }
   statement {

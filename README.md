@@ -23,7 +23,12 @@ Everything is deployed with Terraform from one JSON policy per database.
 | Direction | When | Condition |
 |---|---|---|
 | Up, max 2 sizes | any time, any rule | CPU >= 85% for 20 min, >= 95% for 15 min, >= 99% for 10 min; memory in use >= 85% for 20 min, >= 95% for 15 min; connections >= 95% of the limit for 10 min |
-| Down, max 2 sizes | maintenance window only, all rules for 2 h | CPU < 30%, memory in use < 35%, connections <= 50% of the limit |
+| Down, max 2 sizes | maintenance window only, all rules for 2 h | CPU < 30%, connections <= 50% of the limit, swap <= 64 MiB, IOPS < 50% of the volume IOPS, free memory > 25% of the target class memory |
+
+Optionally, the scale-down rules can be evaluated over the database's **peak
+hours** (e.g. 08:00–18:00 on weekdays, for the last 7 days) instead of the 2 h
+before a night-time maintenance window; the change still happens in the window.
+See [`docs/how-it-works.md`](docs/how-it-works.md#scale-down-over-the-peak-hours-peak_hours).
 
 Safeguards: one size per action, 15 minutes between actions, only when the
 instance is `available`, never outside `baseline_class` ± `max_steps`, and it
@@ -103,7 +108,7 @@ the state to an S3 backend in `versions.tf`.
 
 ### 5. Check it
 
-On the first run (up to 5 minutes), the evaluator only writes the memory and
+On the first run (up to 5 minutes), the evaluator only writes the class-dependent
 connection thresholds for the current class. Decisions start on the next run.
 
 - **CloudWatch → Alarms**, filter `rds-scheduler-`: the rules and the
@@ -164,8 +169,8 @@ make tf-destroy AWS_PROFILE=my-profile
 
 ## Cost
 
-About **US$ 1.90 per database per month** (9 metric alarms at US$ 0.10 and 2
-composite alarms at US$ 0.50). Lambda, Step Functions, DynamoDB and EventBridge
+About **US$ 2.20 per database per month** (11 metric alarms at US$ 0.10, the
+IOPS one billed as 2 metrics, and 2 composite alarms at US$ 0.50). Lambda, Step Functions, DynamoDB and EventBridge
 cost cents and mostly fit in the free tier. The real cost is the larger
 instance while it stays scaled up.
 
@@ -173,7 +178,8 @@ instance while it stays scaled up.
 
 - **Oracle:** the connection limit is read from `processes`. Oracle reserves
   3/4 of the RAM (`memory_target`), so memory usage stays around 75-80% on any
-  class: consider dropping the memory rules for Oracle, mainly in `scale_down`.
+  class: the default scale-down rules use free memory against the target
+  class, swap and IOPS instead of memory usage.
 - **PostgreSQL:** 100% of `max_connections` is unreachable (superuser slots),
   so the default rule uses 95%.
 - **"For 20 minutes" means 20 consecutive minutes** above the threshold. Use
@@ -194,7 +200,7 @@ Layout:
 
 ```text
 cmd/            Lambda entry points (avaliador = evaluator, executor, consulta = status check) and the lock CLI (trava)
-internal/       policy, alarms, decision, evaluator, workflow, notify, RDS and DynamoDB clients
+internal/       policy, alarms, decision, evaluator, peak (peak-hours check), workflow, notify, RDS and DynamoDB clients
 deploy/         Terraform module, environments (registry, example) and a pgbench load test
 examples/       policy examples and templates
 docs/           detailed documentation and the architecture diagram

@@ -42,6 +42,9 @@ func testPolicy() policy.Policy {
 		ScaleDown: &policy.ScaleDown{
 			CPU:         &policy.Rule{BelowPct: 30, Minutes: 120},
 			Connections: &policy.Rule{BelowPct: 50, Minutes: 120},
+			Swap:        &policy.Rule{Minutes: 120, MaxMB: 64},
+			IOPS:        &policy.Rule{BelowPct: 50, Minutes: 120},
+			FreeMemory:  &policy.Rule{AbovePct: 25, Minutes: 120},
 		},
 	}
 }
@@ -95,23 +98,38 @@ func TestRulesNamesAndThresholds(t *testing.T) {
 	for _, r := range Rules("rds-scheduler", testPolicy()) {
 		names = append(names, strings.TrimPrefix(r.Name, "rds-scheduler-db1-"))
 	}
-	want := "up-cpu-85pct-20m up-cpu-99.5pct-10m up-memory-85pct-20m up-connections-100pct-10m down-cpu down-connections"
+	want := "up-cpu-85pct-20m up-cpu-99.5pct-10m up-memory-85pct-20m up-connections-100pct-10m down-cpu down-connections down-swap down-iops down-free-memory"
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("names = %s", got)
 	}
 
 	rules := Rules("rds-scheduler", testPolicy())
 	const gib = 1 << 30
-	if got := rules[2].Threshold(4*gib, 0); !SameThreshold(got, 0.15*4*gib) {
+	c := Capacity{MemoryBytes: 4 * gib, MaxConnections: 300, TargetMemoryBytes: 2 * gib, IOPS: 3000}
+	if got := rules[2].Threshold(c); !SameThreshold(got, 0.15*4*gib) {
 		t.Errorf("memory threshold = %v", got)
 	}
-	if got := rules[3].Threshold(0, 300); got != 300 {
+	if got := rules[3].Threshold(c); got != 300 {
 		t.Errorf("connections up threshold = %v", got)
 	}
-	if got := rules[5].Threshold(0, 300); got != 150 {
+	if got := rules[5].Threshold(c); got != 150 {
 		t.Errorf("connections down threshold = %v", got)
 	}
-	if rules[0].ClassRelative() || !rules[2].ClassRelative() || !rules[5].ClassRelative() {
+	if got := rules[6].Threshold(c); got != 64<<20 {
+		t.Errorf("swap threshold = %v", got)
+	}
+	if got := rules[7].Threshold(c); got != 1500 {
+		t.Errorf("iops threshold = %v", got)
+	}
+	// 25% of the 2 GiB of the target class, not of the current 4 GiB.
+	if got := rules[8].Threshold(c); !SameThreshold(got, 0.5*gib) {
+		t.Errorf("free memory threshold = %v", got)
+	}
+	if got := rules[8].Threshold(Capacity{MemoryBytes: 4 * gib}); got != NeverBreaches {
+		t.Errorf("free memory threshold without a target = %v", got)
+	}
+	if rules[0].ClassRelative() || !rules[2].ClassRelative() || !rules[5].ClassRelative() ||
+		rules[6].ClassRelative() || !rules[7].ClassRelative() || !rules[8].ClassRelative() {
 		t.Error("class relative rules")
 	}
 }
@@ -154,5 +172,27 @@ func TestRead(t *testing.T) {
 	delete(states, Name("rds-scheduler", "db1", "down-cpu"))
 	if _, err := Read("rds-scheduler", p, states); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPeakHoursRulesHaveNoAlarm(t *testing.T) {
+	p := testPolicy()
+	p.ScaleDown.PeakHours = &policy.PeakHours{}
+	for _, r := range Rules("rds-scheduler", p) {
+		if !r.Up {
+			t.Fatalf("scale down rule %s has an alarm", r.Name)
+		}
+	}
+	if n := len(DownRules("rds-scheduler", p)); n != 5 {
+		t.Fatalf("down rules = %d", n)
+	}
+	// No scale-down composite is needed.
+	states := map[string]Alarm{}
+	for _, r := range Rules("rds-scheduler", p) {
+		states[r.Name] = Alarm{Name: r.Name, State: "OK"}
+	}
+	states[Name("rds-scheduler", "db1", ScaleUp)] = Alarm{State: "OK"}
+	if _, err := Read("rds-scheduler", p, states); err != nil {
+		t.Fatal(err)
 	}
 }

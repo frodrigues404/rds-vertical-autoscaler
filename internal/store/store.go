@@ -63,6 +63,15 @@ type State struct {
 	LastTargetClass string    `dynamodbav:"last_target_class"`
 	LastReason      string    `dynamodbav:"last_reason"`
 	LastEvaluatedAt time.Time `dynamodbav:"last_evaluated_at"`
+	// ClassChangedAt is when the evaluator saw a class change made outside
+	// the automation.
+	ClassChangedAt time.Time `dynamodbav:"class_changed_at"`
+	// Peak is the last peak hours check, reused until a new peak period
+	// ends or the class or rules change.
+	PeakKey     string    `dynamodbav:"peak_key"`
+	PeakThrough time.Time `dynamodbav:"peak_through"`
+	PeakOK      bool      `dynamodbav:"peak_ok"`
+	PeakReason  string    `dynamodbav:"peak_reason"`
 
 	// Written by the scaling workflow.
 	ScalingExecution  string    `dynamodbav:"scaling_execution"`
@@ -184,6 +193,19 @@ type Evaluation struct {
 	Reason      string
 	// CooldownUntil, when set, starts a cooldown (e.g. after a manual change).
 	CooldownUntil *time.Time
+	// ClassChangedAt, when set, records a class change made outside the
+	// automation.
+	ClassChangedAt *time.Time
+	// Peak, when set, records a new peak hours check.
+	Peak *PeakCheck
+}
+
+// PeakCheck is the result of a peak hours check (see State).
+type PeakCheck struct {
+	Key     string
+	Through time.Time
+	OK      bool
+	Reason  string
 }
 
 // RecordEvaluation updates only the evaluator-owned attributes of STATE, so
@@ -201,6 +223,17 @@ func (s *Store) RecordEvaluation(ctx context.Context, id string, ev Evaluation) 
 	if ev.CooldownUntil != nil {
 		update += ", cooldown_until = :cd"
 		values[":cd"] = str(ev.CooldownUntil.UTC().Format(time.RFC3339Nano))
+	}
+	if ev.ClassChangedAt != nil {
+		update += ", class_changed_at = :cc"
+		values[":cc"] = str(ev.ClassChangedAt.UTC().Format(time.RFC3339Nano))
+	}
+	if pc := ev.Peak; pc != nil {
+		update += ", peak_key = :pk, peak_through = :pt, peak_ok = :pok, peak_reason = :pr"
+		values[":pk"] = str(pc.Key)
+		values[":pt"] = str(pc.Through.UTC().Format(time.RFC3339Nano))
+		values[":pok"] = &types.AttributeValueMemberBOOL{Value: pc.OK}
+		values[":pr"] = str(pc.Reason)
 	}
 	_, err := s.api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                 aws.String(s.table),
