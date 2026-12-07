@@ -53,6 +53,7 @@ const (
 	BlockAtMinClass           BlockReason = "at_min_class"
 	BlockOutsideWindow        BlockReason = "outside_maintenance_window"
 	BlockNotAuthorized        BlockReason = "not_authorized"
+	BlockSingleAZ             BlockReason = "single_az"
 )
 
 // Instance is the live RDS state relevant for the decision.
@@ -61,6 +62,7 @@ type Instance struct {
 	Class                string
 	Status               string
 	PendingModifications bool
+	MultiAZ              bool
 }
 
 // Input is everything the engine needs to decide.
@@ -181,6 +183,11 @@ func Evaluate(in Input) Decision {
 		return d.block(BlockAtMinClass, "%s, but no smaller allowed class is available", reason)
 	}
 	d.TargetClass = target.String()
+
+	if d.Action == ActionScaleUp && !in.Instance.MultiAZ && !in.Policy.AllowSingleAZScaleUp {
+		return d.block(BlockSingleAZ, "%s, but the instance is Single-AZ: the class change would take it offline "+
+			"for the whole change (10 to 15 min) while it is under load; set allow_single_az_scale_up to allow it", reason)
+	}
 
 	// A simulation goes through the same checks, so it reports exactly what
 	// automatic mode would do.

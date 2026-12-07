@@ -226,6 +226,7 @@ The alarm says "should it scale?". The evaluator still checks, in this order:
 | Current class within the limits (baseline ± 2) | `blocked: outside_policy_limits` |
 | Scale down: inside the maintenance window | `blocked: outside_maintenance_window` |
 | A larger/smaller allowed and compatible class exists | `blocked: at_max_class` / `at_min_class` |
+| Scale up: the instance is Multi-AZ, or `allow_single_az_scale_up: true` | `blocked: single_az` |
 | `apply_immediately: true` | `blocked: not_authorized` (only logged) |
 
 If everything passes:
@@ -445,6 +446,7 @@ template with the default rules is in `examples/templates/default-rules.json`.
 | `allowed_classes` | Optional: restricts to a list of classes. |
 | `apply_immediately` | Authorizes the immediate change. `false` = only logs the decision. |
 | `cooldown_minutes` | Wait after a change (see "Cooldown"). |
+| `allow_single_az_scale_up` | Optional, default `false`: allows scaling up a **Single-AZ** instance. A Single-AZ instance is offline for the whole class change (10 to 15 min), and a scale up happens under load, so it is refused by default (`blocked: single_az`). Scale down, in the maintenance window, is not affected. |
 | `max_connections` | Optional: connection limit, instead of the one read from the parameter group. |
 | `scale_up.cpu` / `memory` / `connections` | Lists of scale-up rules (any one is enough). `above_pct` + `minutes` (+ optional `datapoints`). |
 | `scale_down` | Optional (without it, the database only scales up). Scale-down rules, all together, each optional: `cpu`, `memory`, `connections` and `iops` with `below_pct`; `free_memory` with `above_pct` (of the target class memory); `swap` with `max_mb` (MiB tolerated, default 0). All with `minutes` (above 60 min, a multiple of 5) and optional `datapoints`, except with `peak_hours`. |

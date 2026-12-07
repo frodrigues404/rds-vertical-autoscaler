@@ -87,7 +87,7 @@ func (f *fakeNotifier) Notify(_ context.Context, m notify.Message) error {
 func setup() (*Handler, *fakeStore, *fakeRDS, *bytes.Buffer) {
 	var buf bytes.Buffer
 	st := &fakeStore{policy: automaticPolicy()}
-	r := &fakeRDS{inst: rdsx.Instance{Instance: decision.Instance{ID: "my-database", Class: "db.t3.micro", Status: "available"}}}
+	r := &fakeRDS{inst: rdsx.Instance{Instance: decision.Instance{ID: "my-database", Class: "db.t3.micro", Status: "available", MultiAZ: true}}}
 	h := &Handler{
 		Store: st, RDS: r, Audit: audit.New(audit.NewLogger(&buf)), Now: func() time.Time { return now },
 		Config: Config{
@@ -183,6 +183,7 @@ func TestPrepareRefuses(t *testing.T) {
 		{"manual change meanwhile", func(_ *Handler, _ *fakeStore, r *fakeRDS) { r.inst.Class = "db.t3.medium" }, "class changed"},
 		{"pending modification", func(_ *Handler, _ *fakeStore, r *fakeRDS) { r.inst.PendingModifications = true }, "pending"},
 		{"max lowered", func(_ *Handler, s *fakeStore, _ *fakeRDS) { s.policy.MaxStepsUp = 0 }, "no longer the next"},
+		{"single-az scale up", func(_ *Handler, _ *fakeStore, r *fakeRDS) { r.inst.MultiAZ = false }, "Single-AZ"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -210,6 +211,15 @@ func TestPrepareScaleDownOnlyInMaintenanceWindow(t *testing.T) {
 	r.inst.MaintenanceWindow = "tue:19:45-tue:20:15"
 	if out := run(t, h, "prepare", j); out.TargetClass != "db.t3.micro" {
 		t.Fatalf("inside window: target = %q", out.TargetClass)
+	}
+}
+
+func TestPrepareSingleAZScaleUpWhenAllowed(t *testing.T) {
+	h, st, r, _ := setup()
+	r.inst.MultiAZ = false
+	st.policy.AllowSingleAZScaleUp = true
+	if out := run(t, h, "prepare", job()); out.TargetClass != "db.t3.small" {
+		t.Fatalf("target = %q", out.TargetClass)
 	}
 }
 

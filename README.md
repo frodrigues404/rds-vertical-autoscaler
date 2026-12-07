@@ -32,7 +32,9 @@ See [`docs/how-it-works.md`](docs/how-it-works.md#scale-down-over-the-peak-hours
 
 Safeguards: one size per action, 15 minutes between actions, only when the
 instance is `available`, never outside `baseline_class` ± `max_steps`, and it
-stops acting if someone moves the class outside that range by hand.
+stops acting if someone moves the class outside that range by hand. Scale up
+of a **Single-AZ** instance is refused unless the policy sets
+`allow_single_az_scale_up: true` (it would be offline for the whole change).
 
 Rules are per database and fully configurable: see
 [`examples/`](examples/) and [`docs/how-it-works.md`](docs/how-it-works.md).
@@ -133,7 +135,10 @@ aws cloudwatch set-alarm-state --profile my-profile \
 
 A class change restarts the instance. With Multi-AZ, the downtime is the
 failover (about 1 minute); with Single-AZ, it lasts the whole change (10 to 15
-minutes).
+minutes). That is why scale up of a Single-AZ instance is blocked
+(`blocked: single_az`) unless its policy sets `"allow_single_az_scale_up": true`;
+the test instance in `deploy/terraform/test-rds` is Single-AZ, so set it there
+before this test.
 
 ## Teams notifications (optional)
 

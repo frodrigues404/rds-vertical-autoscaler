@@ -29,7 +29,7 @@ func basePolicy() policy.Policy {
 func baseInput() Input {
 	return Input{
 		Policy:   basePolicy(),
-		Instance: Instance{ID: "orders-db", Class: "db.r6g.xlarge", Status: "available"},
+		Instance: Instance{ID: "orders-db", Class: "db.r6g.xlarge", Status: "available", MultiAZ: true},
 		Now:      now,
 	}
 }
@@ -183,6 +183,49 @@ func TestEvaluate(t *testing.T) {
 			action:  ActionScaleUp,
 			outcome: OutcomeScaleRequested,
 			target:  "db.r6g.2xlarge",
+		},
+		{
+			name:    "single-az scale up is refused by default",
+			mutate:  func(in *Input) { cpuAlarm(in); in.Instance.MultiAZ = false },
+			action:  ActionScaleUp,
+			outcome: OutcomeBlocked,
+			block:   BlockSingleAZ,
+			target:  "db.r6g.2xlarge",
+			reason:  "Single-AZ",
+		},
+		{
+			name: "single-az scale up is simulated as blocked",
+			mutate: func(in *Input) {
+				cpuAlarm(in)
+				in.Instance.MultiAZ = false
+				in.Policy.Mode = policy.ModeSimulation
+			},
+			action:  ActionScaleUp,
+			outcome: OutcomeBlocked,
+			block:   BlockSingleAZ,
+			target:  "db.r6g.2xlarge",
+		},
+		{
+			name: "single-az scale up when the policy allows it",
+			mutate: func(in *Input) {
+				cpuAlarm(in)
+				in.Instance.MultiAZ = false
+				in.Policy.AllowSingleAZScaleUp = true
+			},
+			action:  ActionScaleUp,
+			outcome: OutcomeScaleRequested,
+			target:  "db.r6g.2xlarge",
+		},
+		{
+			name: "single-az scale down is not affected",
+			mutate: func(in *Input) {
+				idleAlarm(in)
+				in.InMaintenanceWindow = true
+				in.Instance.MultiAZ = false
+			},
+			action:  ActionScaleDown,
+			outcome: OutcomeScaleRequested,
+			target:  "db.r6g.large",
 		},
 		{
 			name:    "manual change beyond the limits is respected",

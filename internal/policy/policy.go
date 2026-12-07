@@ -47,6 +47,12 @@ type Policy struct {
 	// When false, decisions are only recorded.
 	ApplyImmediately bool `json:"apply_immediately"`
 	CooldownMinutes  int  `json:"cooldown_minutes"`
+	// AllowSingleAZScaleUp authorizes scaling up a Single-AZ instance. A class
+	// change takes a Single-AZ instance offline for the whole change (10 to 15
+	// minutes), and a scale up happens when the instance is under load, so it
+	// is refused by default. Scaling down, inside the maintenance window, is
+	// not affected.
+	AllowSingleAZScaleUp bool `json:"allow_single_az_scale_up,omitempty"`
 	// MaxConnections overrides the connection limit read from the parameter
 	// group (max_connections). Needed when the parameter is a formula the
 	// automation cannot resolve exactly.

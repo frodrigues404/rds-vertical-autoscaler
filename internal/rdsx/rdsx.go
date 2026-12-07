@@ -39,7 +39,6 @@ type Instance struct {
 	// AllocatedStorage is in GiB; IOPS is the provisioned IOPS, if any.
 	AllocatedStorage int32
 	IOPS             int32
-	MultiAZ          bool
 	// PendingClass is the class of a pending modification, if any.
 	PendingClass string
 	// MaintenanceWindow is the weekly window in UTC, e.g. "sun:05:00-sun:05:30".
@@ -91,11 +90,11 @@ func (c *Client) Describe(ctx context.Context, id string) (Instance, error) {
 			Class:                aws.ToString(db.DBInstanceClass),
 			Status:               aws.ToString(db.DBInstanceStatus),
 			PendingModifications: hasPending(db.PendingModifiedValues),
+			MultiAZ:              aws.ToBool(db.MultiAZ),
 		},
 		Engine:        aws.ToString(db.Engine),
 		EngineVersion: aws.ToString(db.EngineVersion),
 		StorageType:   aws.ToString(db.StorageType),
-		MultiAZ:       aws.ToBool(db.MultiAZ),
 
 		AllocatedStorage: aws.ToInt32(db.AllocatedStorage),
 		IOPS:             aws.ToInt32(db.Iops),
