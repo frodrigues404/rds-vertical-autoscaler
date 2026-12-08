@@ -43,7 +43,9 @@ type Instance struct {
 	PendingClass string
 	// MaintenanceWindow is the weekly window in UTC, e.g. "sun:05:00-sun:05:30".
 	MaintenanceWindow string
-	ParameterGroup    string
+	// BackupWindow is the daily automated backup window in UTC, e.g. "22:00-23:00".
+	BackupWindow   string
+	ParameterGroup string
 }
 
 // Client describes instances and caches orderable classes.
@@ -101,6 +103,7 @@ func (c *Client) Describe(ctx context.Context, id string) (Instance, error) {
 		PendingClass:     pendingClass(db.PendingModifiedValues),
 
 		MaintenanceWindow: aws.ToString(db.PreferredMaintenanceWindow),
+		BackupWindow:      aws.ToString(db.PreferredBackupWindow),
 		ParameterGroup:    parameterGroup(db.DBParameterGroups),
 	}, nil
 }

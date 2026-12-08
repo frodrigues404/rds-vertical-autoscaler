@@ -155,6 +155,19 @@ the maintenance window**:
   class. After a change (automatic or manual), the database needs
   `lookback_days` days of peak on the new class before scaling down again: **at
   most one size per observation period**.
+- **Points not evaluated** (and not counted in the coverage), on any database:
+  - **the RDS backup window** (the instance's `PreferredBackupWindow`): the
+    automated backup raises CPU and IOPS every day and is not application load.
+    To evaluate these points too: `"include_backup_window": true`;
+  - **the warm-up after the instance starts** (`warmup_minutes`, default **60**;
+    0 = evaluate everything): when the instance comes back after more than 15 min
+    without metrics (stopped by an office-hours scheduler, rebooted, restored),
+    the first minutes have cold caches and recompilations (an Oracle instance
+    started every morning stayed at 43–72% CPU for ~35 min). An instance that
+    stays up never has points skipped for this.
+  The result says how many points were skipped. Time with the instance stopped
+  still counts as missing data: a peak that starts long before the instance
+  does fails the 90% coverage.
 - **No `minutes`**: the rules have no window of their own (the peak is the window).
 - **No scale-down alarms**: CloudWatch cannot evaluate only part of the day. The
   evaluator reads the metrics with `GetMetricData`, once when each peak period
@@ -165,9 +178,6 @@ the maintenance window**:
   of the next window (once; again only if the situation changes). In
   `simulation`, the notice says it will only be simulated.
 - Scale up does not change: alarms, at any time.
-- **Pick a start after the database is warm.** A database started every morning
-  by an instance scheduler usually has a CPU spike while it boots; a peak that
-  includes it never passes the CPU rule.
 
 The template is in `examples/templates/default-rules-peak-hours.json`.
 
@@ -450,7 +460,7 @@ template with the default rules is in `examples/templates/default-rules.json`.
 | `max_connections` | Optional: connection limit, instead of the one read from the parameter group. |
 | `scale_up.cpu` / `memory` / `connections` | Lists of scale-up rules (any one is enough). `above_pct` + `minutes` (+ optional `datapoints`). |
 | `scale_down` | Optional (without it, the database only scales up). Scale-down rules, all together, each optional: `cpu`, `memory`, `connections` and `iops` with `below_pct`; `free_memory` with `above_pct` (of the target class memory); `swap` with `max_mb` (MiB tolerated, default 0). All with `minutes` (above 60 min, a multiple of 5) and optional `datapoints`, except with `peak_hours`. |
-| `scale_down.peak_hours` | Optional: evaluates the scale down over the peak hours (see "Scale down over the peak hours"): `start`/`end` (`HH:MM`, multiples of 5 min; `end` <= `start` = ends the next day), `timezone`, `days` (default Mon–Fri), `lookback_days` (default 7). |
+| `scale_down.peak_hours` | Optional: evaluates the scale down over the peak hours (see "Scale down over the peak hours"): `start`/`end` (`HH:MM`, multiples of 5 min; `end` <= `start` = ends the next day), `timezone`, `days` (default Mon–Fri), `lookback_days` (default 7), `warmup_minutes` (default 60) and `include_backup_window` (default `false`). |
 
 Unknown fields are **rejected** (catches typos), and the test
 `internal/policy/files_test.go` validates every policy file in the repository.

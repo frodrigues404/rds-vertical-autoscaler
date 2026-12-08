@@ -349,7 +349,7 @@ func (e *Evaluator) checkPeak(ctx context.Context, p policy.Policy, inst rdsx.In
 		metrics = append(metrics, r.Metric)
 	}
 	rulesJSON, _ := json.Marshal(p.ScaleDown)
-	key := fmt.Sprintf("%s|%s|%v", inst.Class, rulesJSON, thresholds)
+	key := fmt.Sprintf("%s|%s|%v|backup %s", inst.Class, rulesJSON, thresholds, inst.BackupWindow)
 	if state.PeakKey == key && state.PeakThrough.Equal(through) {
 		return peak.Result{OK: state.PeakOK, Reason: state.PeakReason}, nil, nil
 	}
@@ -373,12 +373,27 @@ func (e *Evaluator) checkPeak(ctx context.Context, p policy.Policy, inst rdsx.In
 		if e.Metrics == nil {
 			return peak.Result{}, nil, errors.New("peak hours need the CloudWatch metrics reader")
 		}
+		// Starts are seen in the CPU points, fetched from before the first
+		// period so a start right at its beginning is seen too.
+		warmup, from := h.Warmup(), periods[0].Start
+		if warmup > 0 {
+			from = from.Add(-warmup - peak.StartGap)
+			metrics = append(metrics, alarms.CPU)
+		}
 		slices.Sort(metrics)
-		data, err := e.Metrics.Fetch(ctx, p.DBInstanceID, slices.Compact(metrics), periods[0].Start, through)
+		data, err := e.Metrics.Fetch(ctx, p.DBInstanceID, slices.Compact(metrics), from, through)
 		if err != nil {
 			return peak.Result{}, nil, err
 		}
-		res = peak.Check(rules, thresholds, periods, data)
+		ignored := peak.Warmups(data[alarms.CPU], from, warmup)
+		if !h.IncludeBackupWindow {
+			backups, err := peak.BackupWindows(inst.BackupWindow, periods)
+			if err != nil {
+				return peak.Result{}, nil, err
+			}
+			ignored = append(ignored, backups...)
+		}
+		res = peak.Check(rules, thresholds, periods, data, ignored)
 	}
 	return res, &store.PeakCheck{Key: key, Through: through, OK: res.OK, Reason: res.Reason}, nil
 }

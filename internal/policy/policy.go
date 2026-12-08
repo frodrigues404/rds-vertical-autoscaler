@@ -142,6 +142,23 @@ type PeakHours struct {
 	// LookbackDays is how many days back (today included) are evaluated;
 	// every peak period in them must meet the rules. Default 7.
 	LookbackDays int `json:"lookback_days,omitempty"`
+	// WarmupMinutes after each start of the instance (no metrics for more
+	// than StartGap before) are not evaluated: a cold start (empty caches,
+	// recompilations) is not the daily load. Nil means DefaultWarmupMinutes;
+	// 0 evaluates every point.
+	WarmupMinutes *int `json:"warmup_minutes,omitempty"`
+	// IncludeBackupWindow evaluates the points inside the daily automated
+	// backup window of the instance too. By default they are not evaluated:
+	// the backup is routine, not load of the applications.
+	IncludeBackupWindow bool `json:"include_backup_window,omitempty"`
+}
+
+// Warmup returns the warm-up after each start of the instance.
+func (h PeakHours) Warmup() time.Duration {
+	if h.WarmupMinutes == nil {
+		return DefaultWarmupMinutes * time.Minute
+	}
+	return time.Duration(*h.WarmupMinutes) * time.Minute
 }
 
 // Peak defaults and limits.
@@ -150,6 +167,10 @@ const (
 	// MaxLookbackDays keeps the 5 minute CloudWatch data (kept 63 days) and
 	// a single GetMetricData call within limits.
 	MaxLookbackDays = 31
+	// DefaultWarmupMinutes covers the start of the instances seen so far
+	// (Oracle took about 35 minutes to settle after a daily start).
+	DefaultWarmupMinutes = 60
+	MaxWarmupMinutes     = 240
 )
 
 // DefaultPeakDays are the peak weekdays when none are given.
@@ -190,6 +211,9 @@ func (h PeakHours) validate() error {
 		check(ok, "invalid day %q (use sun, mon, ..., sat)", d)
 	}
 	check(h.LookbackDays >= 1 && h.LookbackDays <= MaxLookbackDays, "lookback_days must be in [1, %d]", MaxLookbackDays)
+	if w := h.WarmupMinutes; w != nil {
+		check(*w >= 0 && *w <= MaxWarmupMinutes && *w%5 == 0, "warmup_minutes must be a multiple of 5 in [0, %d]", MaxWarmupMinutes)
+	}
 	return errors.Join(errs...)
 }
 

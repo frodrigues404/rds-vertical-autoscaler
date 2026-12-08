@@ -3,6 +3,7 @@ package policy
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"rds-scheduler/internal/classes"
 )
@@ -176,7 +177,7 @@ func TestPeakHours(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := p.ScaleDown.PeakHours
-	if h.LookbackDays != 7 || strings.Join(h.Days, ",") != "mon,tue,wed,thu,fri" {
+	if h.LookbackDays != 7 || strings.Join(h.Days, ",") != "mon,tue,wed,thu,fri" || h.Warmup() != time.Hour || h.IncludeBackupWindow {
 		t.Fatalf("defaults: %+v", h)
 	}
 	for name, mutate := range map[string]func(*PeakHours){
@@ -186,6 +187,7 @@ func TestPeakHours(t *testing.T) {
 		"bad timezone": func(h *PeakHours) { h.Timezone = "Mars/Base" },
 		"bad day":      func(h *PeakHours) { h.Days = []string{"monday"} },
 		"lookback":     func(h *PeakHours) { h.LookbackDays = 40 },
+		"warmup":       func(h *PeakHours) { w := 7; h.WarmupMinutes = &w },
 	} {
 		q, _ := Parse([]byte(peakPolicy))
 		mutate(q.ScaleDown.PeakHours)

@@ -1,6 +1,7 @@
 package peak
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,32 +75,107 @@ func TestCheck(t *testing.T) {
 		}
 	}
 
-	if r := Check(rules, th, []Period{p}, data()); !r.OK || !strings.Contains(r.Reason, "CPU max 15.0%") || !strings.Contains(r.Reason, "swap max 8.5 MiB") {
+	if r := Check(rules, th, []Period{p}, data(), nil); !r.OK || !strings.Contains(r.Reason, "CPU max 15.0%") || !strings.Contains(r.Reason, "swap max 8.5 MiB") {
 		t.Fatalf("idle: %+v", r)
 	}
 
 	// One 5 minute point at the threshold blocks.
 	d := data()
 	d[alarms.CPU][100].Value = 30
-	if r := Check(rules, th, []Period{p}, d); r.OK || !strings.Contains(r.Reason, "CPU was 30.0%") {
+	if r := Check(rules, th, []Period{p}, d, nil); r.OK || !strings.Contains(r.Reason, "CPU was 30.0%") {
 		t.Fatalf("cpu point: %+v", r)
 	}
 
 	// Points outside the peak do not count.
 	d = data()
 	d[alarms.CPU] = append(d[alarms.CPU], Point{At: p.End, Value: 99})
-	if r := Check(rules, th, []Period{p}, d); !r.OK {
+	if r := Check(rules, th, []Period{p}, d, nil); !r.OK {
 		t.Fatalf("outside point: %+v", r)
 	}
 
 	// Missing data blocks.
 	d = data()
 	d[alarms.Swap] = d[alarms.Swap][:100]
-	if r := Check(rules, th, []Period{p}, d); r.OK || !strings.Contains(r.Reason, "not enough data") {
+	if r := Check(rules, th, []Period{p}, d, nil); r.OK || !strings.Contains(r.Reason, "not enough data") {
 		t.Fatalf("missing data: %+v", r)
 	}
 
-	if r := Check(rules, th, nil, data()); r.OK {
+	if r := Check(rules, th, nil, data(), nil); r.OK {
 		t.Fatal("no periods must not scale down")
+	}
+}
+
+func TestCheckIgnoresBackupAndWarmup(t *testing.T) {
+	// 07:30-20:00 São Paulo, as seen on a real database: the backup
+	// window 22:00-23:00 UTC (19:00-20:00 there) had a 38% CPU point.
+	p := Period{Start: time.Date(2026, 12, 7, 7, 30, 0, 0, sp), End: time.Date(2026, 12, 7, 20, 0, 0, 0, sp)}
+	rules := []alarms.Rule{{Metric: alarms.CPU, Rule: policy.Rule{BelowPct: 30}}}
+	th := map[string]float64{alarms.CPU: 30}
+	cpu := series(p, func(int) float64 { return 8 })
+	cpu[len(cpu)-12].Value = 38.3 // 19:00
+
+	if r := Check(rules, th, []Period{p}, map[string][]Point{alarms.CPU: cpu}, nil); r.OK {
+		t.Fatal("the backup point must block without exclusions")
+	}
+	backups, err := BackupWindows("22:00-23:00", []Period{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Check(rules, th, []Period{p}, map[string][]Point{alarms.CPU: cpu}, backups)
+	if !r.OK || !strings.Contains(r.Reason, "12 points") {
+		t.Fatalf("backup window: %+v", r)
+	}
+
+	// A window that crosses midnight UTC.
+	w, _ := BackupWindows("23:30-00:30", []Period{p})
+	at := time.Date(2026, 12, 8, 0, 15, 0, 0, time.UTC)
+	if !skipped(at, w) || skipped(at.Add(30*time.Minute), w) {
+		t.Fatalf("overnight backup window: %v", w)
+	}
+	if _, err := BackupWindows("22h", []Period{p}); err == nil {
+		t.Fatal("invalid window accepted")
+	}
+}
+
+func TestWarmups(t *testing.T) {
+	// Peak from 06:00; the instance is off until 06:35 and its CPU is high
+	// while it starts (as on 2026-12-07: 43%, 72%, 54% until 07:10).
+	p := Period{Start: time.Date(2026, 12, 7, 6, 0, 0, 0, sp), End: time.Date(2026, 12, 7, 20, 0, 0, 0, sp)}
+	from := p.Start.Add(-75 * time.Minute)
+	var cpu []Point
+	for at := time.Date(2026, 12, 7, 6, 35, 0, 0, sp); at.Before(p.End); at = at.Add(Step) {
+		v := 8.0
+		if at.Before(time.Date(2026, 12, 7, 7, 10, 0, 0, sp)) {
+			v = 72
+		}
+		cpu = append(cpu, Point{At: at, Value: v})
+	}
+	w := Warmups(cpu, from, time.Hour)
+	if len(w) != 1 || !w[0].Start.Equal(cpu[0].At) {
+		t.Fatalf("warmups = %v", w)
+	}
+	rules := []alarms.Rule{{Metric: alarms.CPU, Rule: policy.Rule{BelowPct: 30}}}
+	th := map[string]float64{alarms.CPU: 30}
+	// 7 points missing before the start, within the 90% coverage.
+	if r := Check(rules, th, []Period{p}, map[string][]Point{alarms.CPU: cpu}, w); !r.OK {
+		t.Fatalf("warm-up: %+v", r)
+	}
+	if r := Check(rules, th, []Period{p}, map[string][]Point{alarms.CPU: cpu}, nil); r.OK {
+		t.Fatal("the start must block without the warm-up")
+	}
+
+	// Running all along: no start. Two lost points are not a start either.
+	running := series(Period{Start: from, End: p.End}, func(int) float64 { return 8 })
+	running = append(running[:50], running[52:]...)
+	if w := Warmups(running, from, time.Hour); len(w) != 0 {
+		t.Fatalf("running instance: %v", w)
+	}
+	// A reboot: 20 minutes without points.
+	rebooted := append(slices.Clone(running[:100]), running[105:]...)
+	if w := Warmups(rebooted, from, time.Hour); len(w) != 1 || !w[0].Start.Equal(running[105].At) {
+		t.Fatalf("reboot: %v", w)
+	}
+	if w := Warmups(cpu, from, 0); w != nil {
+		t.Fatal("warm-up 0 must ignore nothing")
 	}
 }

@@ -69,6 +69,66 @@ func Periods(h policy.PeakHours, now time.Time) ([]Period, error) {
 	return out, nil
 }
 
+// StartGap is how long an instance must have no metrics for its next point
+// to count as a start (stopped by a scheduler, rebooted, restored). A couple
+// of points lost by CloudWatch are not a start.
+const StartGap = 15 * time.Minute
+
+// Warmups returns the warm-up after each start of the instance seen in
+// points, which were fetched from from: a first point more than StartGap
+// after from, or after a gap of more than StartGap.
+func Warmups(points []Point, from time.Time, warmup time.Duration) []Period {
+	if warmup <= 0 {
+		return nil
+	}
+	var out []Period
+	prev := from.Add(-Step)
+	for _, pt := range points {
+		if pt.At.Sub(prev) > StartGap {
+			out = append(out, Period{Start: pt.At, End: pt.At.Add(warmup)})
+		}
+		prev = pt.At
+	}
+	return out
+}
+
+// BackupWindows returns the daily backup window ("HH:MM-HH:MM", UTC, as RDS
+// reports it) on every day around the periods. An empty window returns none.
+func BackupWindows(window string, periods []Period) ([]Period, error) {
+	if window == "" || len(periods) == 0 {
+		return nil, nil
+	}
+	from, to, ok := strings.Cut(window, "-")
+	s, err1 := time.Parse("15:04", from)
+	e, err2 := time.Parse("15:04", to)
+	if !ok || err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("invalid backup window %q", window)
+	}
+	first, last := periods[0].Start.UTC(), periods[len(periods)-1].End.UTC()
+	var out []Period
+	for day := time.Date(first.Year(), first.Month(), first.Day()-1, 0, 0, 0, 0, time.UTC); !day.After(last); day = day.AddDate(0, 0, 1) {
+		w := Period{
+			Start: day.Add(time.Duration(s.Hour())*time.Hour + time.Duration(s.Minute())*time.Minute),
+			End:   day.Add(time.Duration(e.Hour())*time.Hour + time.Duration(e.Minute())*time.Minute),
+		}
+		if !w.End.After(w.Start) {
+			w.End = w.End.Add(24 * time.Hour)
+		}
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+// skipped reports whether the Step starting at t overlaps an ignored interval.
+func skipped(t time.Time, ignored []Period) bool {
+	for _, iv := range ignored {
+		if t.Before(iv.End) && t.Add(Step).After(iv.Start) {
+			return true
+		}
+	}
+	return false
+}
+
 // Point is the value of a metric over one Step.
 type Point struct {
 	At    time.Time
@@ -82,20 +142,31 @@ type Result struct {
 }
 
 // Check verifies every rule over every period. thresholds holds the
-// threshold of each rule metric.
-func Check(rules []alarms.Rule, thresholds map[string]float64, periods []Period, data map[string][]Point) Result {
+// threshold of each rule metric. Points that overlap an ignored interval
+// (backup window, warm-up after a start) are not evaluated and not expected.
+func Check(rules []alarms.Rule, thresholds map[string]float64, periods []Period, data map[string][]Point, ignored []Period) Result {
 	if len(periods) == 0 {
 		return Result{Reason: "no completed peak period in the lookback days"}
+	}
+	expected := make([]int, len(periods))
+	skippedPoints := 0
+	for i, p := range periods {
+		for t := p.Start; !t.Add(Step).After(p.End); t = t.Add(Step) {
+			if skipped(t, ignored) {
+				skippedPoints++
+			} else {
+				expected[i]++
+			}
+		}
 	}
 	var summary []string
 	for _, r := range rules {
 		limit := thresholds[r.Metric]
 		worst, seen := math.NaN(), false
-		for _, p := range periods {
-			expected := int(p.End.Sub(p.Start) / Step)
+		for i, p := range periods {
 			n := 0
 			for _, pt := range data[r.Metric] {
-				if pt.At.Before(p.Start) || pt.At.Add(Step).After(p.End) {
+				if pt.At.Before(p.Start) || pt.At.Add(Step).After(p.End) || skipped(pt.At, ignored) {
 					continue
 				}
 				n++
@@ -108,16 +179,20 @@ func Check(rules []alarms.Rule, thresholds map[string]float64, periods []Period,
 					worst, seen = pt.Value, true
 				}
 			}
-			if float64(n) < MinCoverage*float64(expected) {
+			if float64(n) < MinCoverage*float64(expected[i]) {
 				return Result{Reason: fmt.Sprintf("%s has %d of %d points in the peak of %s: not enough data",
-					label(r.Metric), n, expected, p.Start.Format("2006-01-02"))}
+					label(r.Metric), n, expected[i], p.Start.Format("2006-01-02"))}
 			}
 		}
 		summary = append(summary, fmt.Sprintf("%s %s %s (rule %s %s)", label(r.Metric), extreme(r), format(r.Metric, worst), comparison(r.Metric), format(r.Metric, limit)))
 	}
 	first, last := periods[0].Start, periods[len(periods)-1].Start
-	return Result{OK: true, Reason: fmt.Sprintf("scale down rules met in all %d peak periods from %s to %s: %s",
-		len(periods), first.Format("2006-01-02"), last.Format("2006-01-02"), strings.Join(summary, "; "))}
+	reason := fmt.Sprintf("scale down rules met in all %d peak periods from %s to %s: %s",
+		len(periods), first.Format("2006-01-02"), last.Format("2006-01-02"), strings.Join(summary, "; "))
+	if skippedPoints > 0 {
+		reason += fmt.Sprintf(" (%d points of backup window or warm-up after a start not evaluated)", skippedPoints)
+	}
+	return Result{OK: true, Reason: reason}
 }
 
 // worse reports whether v is closer to breaking the rule than w: the
